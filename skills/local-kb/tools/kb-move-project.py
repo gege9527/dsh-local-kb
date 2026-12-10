@@ -201,6 +201,7 @@ def apply_plan(kb_root, plan_path, allow_body=False):
     print("备份: " + backup)
 
     staged = []
+    promoted = []  # 已成功的 tmp→dst；回滚只认这张登记表
     try:
         for m in moves:
             src = os.path.join(kb_root, m["dir_old"])
@@ -208,17 +209,26 @@ def apply_plan(kb_root, plan_path, allow_body=False):
             os.rename(src, tmp)
             staged.append((m, tmp))
         for m, tmp in staged:
-            os.rename(tmp, os.path.join(kb_root, m["dir_new"]))
-    except OSError as error:
-        # 回滚：把已改名的目录与尚未搬完的 .__mv__ 都挪回原位；备份仍在 .backup/
-        for m, tmp in reversed(staged):
-            src = os.path.join(kb_root, m["dir_old"])
             dst = os.path.join(kb_root, m["dir_new"])
+            os.rename(tmp, dst)
+            promoted.append((m, tmp, dst))
+    except OSError as error:
+        # 回滚分两类，都按登记表走，不拿 isdir(dst) 反推归属：
+        # dst 可能正是前一条 promotion 刚搬成功的目录，反推会把它挪进失败条目的 src，
+        # 结果是两个项目内容串位、原目录消失、还留下 .__mv__。
+        # 先撤 promotion 成功的（dst→src），再撤还停在 tmp 的（tmp→src）：
+        # 反过来的话，swap 场景里 src 会被别人的 dst 占着，挪不回去。
+        promoted_tmp = {tmp for _m, tmp, _dst in promoted}
+        for m, _tmp, dst in reversed(promoted):
             try:
-                if os.path.isdir(dst) and not os.path.exists(src):
-                    os.rename(dst, src)
-                elif os.path.isdir(tmp) and not os.path.exists(src):
-                    os.rename(tmp, src)
+                os.rename(dst, os.path.join(kb_root, m["dir_old"]))
+            except OSError:
+                pass
+        for m, tmp in reversed(staged):
+            if tmp in promoted_tmp:
+                continue
+            try:
+                os.rename(tmp, os.path.join(kb_root, m["dir_old"]))
             except OSError:
                 pass
         print("✖ 移动失败：%s（已尝试回滚，备份在 %s）" % (error, backup))
@@ -240,16 +250,24 @@ def apply_plan(kb_root, plan_path, allow_body=False):
             if os.path.abspath(old_page) != os.path.abspath(new_page):
                 os.remove(old_page)
 
+    # 目录已改名，而 ref_files 记的是 plan 期的旧路径；其中可能包含别的被移动项目的文件。
+    # 按全部 moves 的 dir_old→dir_new 前缀重映射后再打开，否则「B 目录里的文档引用 A」
+    # 在 A 先搬走时 isfile 落空、改写被静默丢掉，结果取决于 paths.yaml 顺序。
+    dir_map = [(m["dir_old"] + "/", m["dir_new"] + "/") for m in moves]
+
+    def remap_ref(rel):
+        for old, new in dir_map:
+            if rel.startswith(old):
+                return new + rel[len(old):]
+        return rel
+
     replaced = 0
     for m in moves:
         old_path = "projects/" + m["id_old"] + "/"
         new_path = "projects/" + m["id_new"] + "/"
         rx = bare_re(m["id_old"])
         for rel in m["ref_files"]:
-            # 目录已改名：本项目自己的引用要用新路径打开
-            if rel.startswith(m["dir_old"] + "/"):
-                rel = m["dir_new"] + rel[len(m["dir_old"]):]
-            p = os.path.join(kb_root, rel)
+            p = os.path.join(kb_root, remap_ref(rel))
             if not os.path.isfile(p):
                 continue
             text = read_text(p)

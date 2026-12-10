@@ -29,6 +29,7 @@ const write = (rel, text) => {
 const note = (fields, body) => ['---', ...fields, '---', '', body, ''].join('\n')
 const projectPage = (id) => '---\ntitle: ' + id + '\nproject_id: ' + id + '\n---\n\n## 项目资料\n'
 
+write('paths.yaml', '')
 write('memory/MEMORY.md', '# 全局\n## feedback\n')
 write('projects/p1/p1.md', projectPage('p1'))
 write('projects/p1/memory/MEMORY.md', [
@@ -149,6 +150,7 @@ w2('paths.yaml', [
   '  path: ' + path.join(kb2, '..', 'dup2'),
   '  git_remote: none',
 ].join('\n'))
+w2('memory/MEMORY.md', '# idx\n')
 const parsed2 = JSON.parse(spawnSync(py, [tool, kb2, '--json'], { encoding: 'utf8' }).stdout)
 check('id 与路径不符报错', parsed2.errors.some((e) => e.includes('项目 id 与路径不符') && e.includes('wrong-name')), parsed2.errors.join(' | '))
 check('id 重复报错', parsed2.errors.some((e) => e.includes('项目 id 重复') && e.includes('dup')), parsed2.errors.join(' | '))

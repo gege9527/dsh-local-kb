@@ -25,6 +25,9 @@ const write = (rel, text) => {
   fs.mkdirSync(path.dirname(full), { recursive: true })
   fs.writeFileSync(full, text)
 }
+// 库根前置：kb-search/kb-check 现在拒绝「不是知识库根」的路径（缺 paths.yaml / memory 即 exit 2）。
+write('paths.yaml', '')
+write('memory/MEMORY.md', '# 全局\n')
 const summaryOf = (rel) => {
   const text = fs.readFileSync(path.join(root, '.kb-index', 'cards', rel), 'utf8')
   const match = text.match(/^## 摘要\n([\s\S]*?)\n\n## /m)
@@ -109,6 +112,9 @@ check('kb-card / kb-search 共用 kb_common', readSrc('kb-card.py').includes('fr
 
 // 6) 版本不符时的提示必须说清「整库重建」，不能谎称「过期 N 篇」
 const verRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'kb-ver-'))
+fs.writeFileSync(path.join(verRoot, 'paths.yaml'), '')
+fs.mkdirSync(path.join(verRoot, 'memory'), { recursive: true })
+fs.writeFileSync(path.join(verRoot, 'memory', 'MEMORY.md'), '# 全局\n')
 fs.mkdirSync(path.join(verRoot, 'docs'), { recursive: true })
 fs.writeFileSync(path.join(verRoot, 'docs', 'a.md'), '---\ntitle: A\n---\n\n正文内容\n')
 execFileSync('python3', [cardPy, verRoot], { stdio: 'ignore' })

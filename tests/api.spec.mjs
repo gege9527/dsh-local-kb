@@ -24,6 +24,7 @@ mk('projects/demo/memory/MEMORY.md', '# demo\n- [a](a.md)\n')
 mk('projects/demo/memory/a.md', 'x')
 mk('projects/demo/demo.md', '---\ntitle: demo\n---\n')
 mk('docs/guide.md', '# guide\n')
+mk('projects/demo/docs/analysis.md', '# analysis\n') // 项目内文档：概览必须与 kb-check 同口径合计
 fs.writeFileSync(path.join(KB_ROOT, 'paths.yaml'), 'demo:\n  path: /tmp/demo\n')
 
 const routes = []
@@ -135,7 +136,7 @@ check('overview 返回项目数组', Array.isArray(overviewBody.projects), JSON.
 check('overview 统计到项目', overviewBody.projects.length === 1, JSON.stringify(overviewBody.projects))
 check('overview 项目里带记忆条数', overviewBody.projects[0]?.memories === 1, JSON.stringify(overviewBody.projects[0]))
 check('overview 项目里带索引行数', overviewBody.projects[0]?.indexLines === 3, JSON.stringify(overviewBody.projects[0]))
-check('overview 统计到文档', overviewBody.docs === 1, String(overviewBody.docs))
+check('overview 统计到文档（全局 docs + 项目 docs）', overviewBody.docs === 2, String(overviewBody.docs))
 check('overview 标出已登记路径', overviewBody.projects[0]?.path === '/tmp/demo', JSON.stringify(overviewBody.projects[0]))
 
 const failed = results.filter((r) => !r.ok)

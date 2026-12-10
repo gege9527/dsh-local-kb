@@ -8,16 +8,19 @@
 只依赖标准库；被同目录脚本 import（python3 tools/kb-card.py 时脚本目录在 sys.path[0]）。
 """
 
+import hashlib
 import json
 import os
 import re
+import sys
 
 CARD_DIR = ".kb-index/cards"
 VERSION_FILE = ".card-version"
+# 8 = 卡片名冲突时加内容哈希后缀（slug 撞车的文档不再互相覆盖）；
 # 7 = 项目页卡片补「路径/关键词」；6 = 概念关键词替代固定小节；
 # 5 = 项目页不再输出固定小节；4 = 多行 tags 进卡片；3 = 摘要回退链。
 # 检索端按它判断整库重建。
-CARD_VERSION = 7
+CARD_VERSION = 8
 SKIP_DIRS = {".kb-index", "archive", "node_modules", ".git"}
 
 # 知识库目录名固定：位置可以换，名字不可换。
@@ -28,17 +31,27 @@ def resolve_root():
     """知识库根：父目录来自插件设置，库名固定 <parent>/.local-kb。
 
     设置文件是 $DSH_HOME/local-kb/settings.json（DSH_HOME 默认 ~/.dsh）。
-    没有设置、读不动、父目录非法 → ~/.local-kb，与插件侧默认一致。
+    没有设置 → ~/.local-kb，与插件侧默认一致。
+    设置存在但读不动 / 不是 JSON / 父目录非法 → 报错退出（2），绝不静默回落：
+    回落会让检索拿错库，把「配置坏了」谎报成「这个主题没入库」。
     脚本的位置参数仍然优先：第一个位置参数就是库路径。
     """
     dsh_home = os.environ.get("DSH_HOME") or os.path.expanduser("~/.dsh")
+    settings = os.path.join(dsh_home, "local-kb", "settings.json")
     try:
-        with open(os.path.join(dsh_home, "local-kb", "settings.json"), encoding="utf-8") as handle:
+        with open(settings, encoding="utf-8") as handle:
             parent = (json.load(handle) or {}).get("parent")
-    except Exception:
+    except FileNotFoundError:
         parent = None
+    except (OSError, ValueError) as error:
+        sys.stderr.write("kb: 无法读取 %s（%s）；修好设置或显式传 KB_ROOT 再跑\\n" % (settings, error))
+        raise SystemExit(2)
     if isinstance(parent, str) and parent.strip():
-        return os.path.join(os.path.expanduser(parent.strip()), DEFAULT_KB_DIR)
+        resolved = os.path.expanduser(parent.strip())
+        if not os.path.isabs(resolved):
+            sys.stderr.write("kb: 设置里的父目录不是绝对路径: %r\\n" % parent)
+            raise SystemExit(2)
+        return os.path.join(resolved, DEFAULT_KB_DIR)
     return os.path.expanduser(os.path.join("~", DEFAULT_KB_DIR))
 
 
@@ -128,6 +141,26 @@ def shortest_unique_suffix(parts, siblings):
 def slug_of(rel):
     stem = rel[:-3] if rel.endswith(".md") else rel
     return re.sub(r"[^A-Za-z0-9\u4e00-\u9fff]+", "-", stem).strip("-")
+
+
+def card_slugs(rels):
+    """rels → {rel: 卡片文件名（不含 .md）}，撞车的成员统一加内容哈希后缀。
+
+    slug_of 把 / 、 _ 、 - 都折成 -：docs/a/b.md 与 docs/a-b.md 同名，
+    后写的卡覆盖先写的，那篇文档从此检索不到且没有任何告警。撞车时**所有成员**
+    都加哈希（只给后出现的加会随遍历顺序漂移），结果与顺序无关。
+    """
+    groups = {}
+    for rel in rels:
+        groups.setdefault(slug_of(rel), []).append(rel)
+    out = {}
+    for name, members in groups.items():
+        if len(members) == 1:
+            out[members[0]] = name
+            continue
+        for rel in members:
+            out[rel] = name + "-" + hashlib.sha1(rel.encode("utf-8")).hexdigest()[:6]
+    return out
 
 
 def iter_docs(kb_root):

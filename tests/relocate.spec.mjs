@@ -65,6 +65,21 @@ const legacy = legacyDirOf(kbRoot, '20261120162734')
 check('旧库目录名带秒级时间戳', path.basename(legacy) === '.local-kb-old-20261120162734', legacy)
 check('旧库目录同父目录', path.dirname(legacy) === path.dirname(kbRoot), legacy)
 
+// 8) 卡片索引与备份快照不跟着搬（生成物 + 本地回滚快照，复制纯浪费）
+const genParent = path.join(work, 'data2')
+fs.mkdirSync(genParent)
+fs.mkdirSync(path.join(kbRoot, '.kb-index', 'cards'), { recursive: true })
+fs.writeFileSync(path.join(kbRoot, '.kb-index', 'cards', 'x.md'), 'card')
+fs.mkdirSync(path.join(kbRoot, '.backup'), { recursive: true })
+fs.writeFileSync(path.join(kbRoot, '.backup', 'snap.tar.gz'), 'snap')
+const genPre = await precheckRelocate({ kbRoot, parent: genParent })
+check('预检不统计卡片与备份', genPre.plan.files === 3, JSON.stringify(genPre.plan))
+const genCopy = await relocateCopy({ kbRoot, parent: genParent })
+check('复制成功（排除生成物）', genCopy.ok === true, JSON.stringify(genCopy))
+check('目标不含卡片索引', !fs.existsSync(path.join(genParent, '.local-kb', '.kb-index')))
+check('目标不含备份快照', !fs.existsSync(path.join(genParent, '.local-kb', '.backup')))
+check('目标仍含正文', fs.existsSync(path.join(genParent, '.local-kb', 'paths.yaml')))
+
 fs.rmSync(work, { recursive: true, force: true })
 
 const failed = results.filter((r) => !r).length

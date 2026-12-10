@@ -109,10 +109,18 @@ check('无变化时无删除', second.deleted.length === 0, JSON.stringify(secon
 check('无变化时跳过远端扫描', propfindCount === scansBefore, '多了 ' + (propfindCount - scansBefore) + ' 次 PROPFIND')
 check('跳过时标记 skipped', second.skipped === true, JSON.stringify(second.skipped))
 
+// 只改内容、没有本地删除 → 不该扫远端（单写者假设下不会产生远端孤儿）
+write('README.md', 'readme v2')
+const scansBeforeEdit = propfindCount
+const editOnly = await syncRoot({ kbRoot: kb, url, user: 'u', password: 'p', previousMap: second.fileMap })
+check('只改内容时推送', editOnly.pushed.includes('README.md'), JSON.stringify(editOnly.pushed))
+check('只改内容时跳过远端扫描', propfindCount === scansBeforeEdit, '多了 ' + (propfindCount - scansBeforeEdit) + ' 次 PROPFIND')
+check('只改内容时无删除', editOnly.deleted.length === 0, JSON.stringify(editOnly.deleted))
+
 // 本地删一个文件 → 远端跟着删
 fs.rmSync(path.join(kb, 'docs', 'a.md'))
 write('docs/new.md', 'new')
-const third = await syncRoot({ kbRoot: kb, url, user: 'u', password: 'p', previousMap: second.fileMap })
+const third = await syncRoot({ kbRoot: kb, url, user: 'u', password: 'p', previousMap: editOnly.fileMap })
 check('新增文件被推送', third.pushed.includes('docs/new.md'), JSON.stringify(third.pushed))
 check('本地删除被镜像到远端', third.deleted.includes('docs/a.md'), JSON.stringify(third.deleted))
 check('远端不再有该文件', !remote.has('docs/a.md'))

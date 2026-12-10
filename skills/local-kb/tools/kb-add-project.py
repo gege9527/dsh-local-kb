@@ -12,10 +12,10 @@ id 规则与 kb-move-project.py / kb-check.py 完全一致：能保证唯一的�
 
 用法:
   kb-add-project.py <KB_ROOT> --path <绝对路径> [--title 名称] [--description 一句话]
-                    [--alias 别名]... [--git-remote URL] [--dry-run] [--no-check]
+                    [--alias 别名]... [--git-remote URL] [--dry-run] [--no-check] [--force]
 
 退出码:
-  0 = 完成；1 = 校验失败；2 = 拒绝（路径不存在 / 重复登记 / id 冲突）
+  0 = 完成；1 = 校验失败；2 = 拒绝（路径不存在 / 重复登记 / id 冲突 / 目标已存在）
 """
 
 import argparse
@@ -141,6 +141,7 @@ def main(argv):
     ap.add_argument("--git-remote", help="git 地址；默认自动探测 origin，无则 none")
     ap.add_argument("--dry-run", action="store_true", help="只打印计划，不写盘")
     ap.add_argument("--no-check", action="store_true", help="写完不跑 kb-check")
+    ap.add_argument("--force", action="store_true", help="目标已存在时仍覆盖（重建项目页与记忆索引）")
     args = ap.parse_args(argv)
 
     kb_root = norm_path(args.kb_root)
@@ -196,6 +197,16 @@ def main(argv):
     print("新建 projects/%s/memory/MEMORY.md" % pid)
     if drifted:
         print("注意：新增后这些已有 id 不再唯一，需跑 kb-move-project.py --scan: %s" % "、".join(drifted))
+    # 目标已存在时拒绝覆盖：登记丢了但目录还在（手改 paths.yaml / 换设备同步半途）
+    # 是真实场景，直接 write_text 会把用户手写的项目页清空，且没有任何提示。
+    existing_targets = [t for t in (page_path, mem_index) if os.path.exists(t)]
+    if existing_targets and not args.force:
+        print("目标已存在，拒绝覆盖（确实要重建加 --force）: %s"
+              % "、".join(os.path.relpath(t, kb_root) for t in existing_targets), file=sys.stderr)
+        return 2
+    if existing_targets:
+        print("注意：--force 会覆盖已有文件: %s"
+              % "、".join(os.path.relpath(t, kb_root) for t in existing_targets))
     if args.dry_run:
         print("（dry-run：未写文件）")
         return 0

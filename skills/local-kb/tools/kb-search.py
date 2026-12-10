@@ -18,7 +18,7 @@ import sys
 
 # 同目录模块：被 importlib 直接加载时 sys.path 里没有脚本目录，显式补上
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kb_common import CARD_DIR, CARD_VERSION, frontmatter, iter_docs, read_version, resolve_root, slug_of, version_path
+from kb_common import CARD_DIR, CARD_VERSION, card_slugs, frontmatter, iter_docs, read_version, resolve_root, version_path
 # 默认知识库根：与插件设置同源（<parent>/.local-kb，缺省 ~/.local-kb）
 DEFAULT_KB = resolve_root()
 MAX_HITS_PER_DOC = 3
@@ -61,8 +61,12 @@ def detect_stale(kb_root, cards_dir):
     stale = 0
     if read_version(cards_dir) != CARD_VERSION:
         return 0, 0, True
-    for rel, full in iter_docs(kb_root):
-        card = os.path.join(cards_dir, slug_of(rel) + ".md")
+    docs = list(iter_docs(kb_root))
+    # 实测（2026-12-09，1013 篇）：读卡名映射文件 0.39s vs 现场算 slug 0.34s ——
+    # 映射反而是负优化，所以不做缓存，直接算。
+    names = card_slugs([rel for rel, _ in docs])
+    for rel, full in docs:
+        card = os.path.join(cards_dir, names[rel] + ".md")
         try:
             if not os.path.exists(card):
                 missing += 1
@@ -331,20 +335,64 @@ def grade_hits(rows, prim, sec, query):
     return "weak", detail
 
 
-def snippets(path, terms, kb_root):
+def snippets(path, prim, sec):
+    """返回 [(行号, 片段)]：正文主词命中优先，frontmatter 只作兜底。
+
+    旧实现从头扫、命中任一词就收前 3 行：frontmatter 的 title/description 一旦命中
+    普通 bigram，片段就全落在元数据上（实测 8 条查询 55 个片段里 19 个 L≤8），
+    AI 拿着行号去读原文只能读到 YAML。现在按「主词命中数×词长 + 辅助词」给正文每行
+    打分取最高分，frontmatter 区不参与；正文一次都不命中时才退回全文扫描。
+    """
+    terms = prim + sec
+    if not terms:
+        return []
     best = sorted(terms, key=len, reverse=True)
-    hits = []
     try:
         lines = open(path, encoding="utf-8", errors="replace").read().split("\n")
     except OSError:
-        return hits
-    for i, line in enumerate(lines, 1):
-        low = line.lower()
-        if any(t in low for t in best):
-            hits.append((i, line.strip()[:SNIPPET_CHARS]))
-            if len(hits) >= MAX_HITS_PER_DOC:
+        return []
+
+    # frontmatter 边界：首个 --- 到下一个 ---（最多找 400 行，防止坏文件卡住）
+    body_start = 0
+    if lines and lines[0].strip() == "---":
+        for i in range(1, min(len(lines), 400)):
+            if lines[i].strip() == "---":
+                body_start = i + 1
                 break
-    return hits
+
+    # 与卡片层/记忆层同一套边界：ASCII 短词不能在片段里靠子串蒙中（oa ≠ oaid）
+    contains = {t: term_matcher(t)[1] for t in terms}
+
+    def score(line):
+        low = line.lower()
+        total = 0.0
+        for t in prim:
+            if contains[t](low):
+                total += 3.0 * len(t)
+        for t in sec:
+            if contains[t](low):
+                total += 1.0 * len(t)
+        return total
+
+    scored = []
+    for i, line in enumerate(lines[body_start:], body_start + 1):
+        if not line.strip():
+            continue
+        s = score(line)
+        if s > 0:
+            scored.append((s, i, line.strip()[:SNIPPET_CHARS]))
+    if not scored:
+        # 正文没有命中：退回全文扫描，保证仍有片段可指（总比没有强）
+        for i, line in enumerate(lines, 1):
+            low = line.lower()
+            if any(contains[t](low) for t in best):
+                scored.append((1.0, i, line.strip()[:SNIPPET_CHARS]))
+                if len(scored) >= MAX_HITS_PER_DOC:
+                    break
+        return [(i, text) for _, i, text in scored]
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    picked = sorted(scored[:MAX_HITS_PER_DOC], key=lambda item: item[1])
+    return [(i, text) for _, i, text in picked]
 
 
 MEMORY_SKIP = {"MEMORY.md", "_topic.md"}
@@ -393,9 +441,12 @@ def memory_hits(kb_root, query, limit=5):
     if not items or (not prim and not sec):
         return []
     n = len(items)
+    # 记忆层与卡片层必须同一套词边界：oa 不能靠 oaid/caid 命中，ai 不能靠 email 命中。
+    # df 与下面的 primary_hit 同源，否则「打分按子串、入选按边界」会自相矛盾。
+    contains = {t: term_matcher(t)[1] for t in prim + sec}
     table = {}
     for t in prim + sec:
-        df = sum(1 for it in items if t in it["body"])
+        df = sum(1 for it in items if contains[t](it["body"]))
         if df:
             table[t] = math.log((n + 1) / (df + 0.5))
     if not table:
@@ -408,8 +459,8 @@ def memory_hits(kb_root, query, limit=5):
         primary_hit = False
         sec_hits = 0
         for t, w in table.items():
-            if t in it["body"]:
-                s += w * (3 if t in it["desc"].lower() else 1)
+            if contains[t](it["body"]):
+                s += w * (3 if contains[t](it["desc"].lower()) else 1)
                 if t in prim:
                     primary_hit = True
                 else:
@@ -435,7 +486,26 @@ def rebuild_cards(kb_root):
     没有片段和行号的假命中。
     """
     card_py = os.path.join(os.path.dirname(__file__), "kb-card.py")
-    return subprocess.run([sys.executable, card_py, kb_root, "--prune"], capture_output=True, check=False).returncode
+    proc = subprocess.run([sys.executable, card_py, kb_root, "--prune"], capture_output=True, check=False)
+    # 失败时把子进程 stderr 尾部交给调用方：只留 returncode 的话，卡片目录不可写这类
+    # 真原因会被吞掉，用户只看到「重建失败」，却仍拿着旧卡片的结果当答案。
+    tail = "\n".join(proc.stderr.decode("utf-8", "replace").strip().splitlines()[-3:])
+    return proc.returncode, tail
+
+
+def missing_root_parts(kb_root):
+    """显式传入的库根必须带 paths.yaml 与 memory/：缺任何一个都不是库根。
+
+    只校验显式位置参数：默认根由设置决定，缺库是「还没建库」，仍按未命中提示。
+    显式路径传错（临时目录、项目目录）时绝不能走「未命中：这个主题多半没入库」，
+    那是把路径错误伪装成知识库结论，和 resolve_root 的 fail-fast 初衷相反。
+    """
+    missing = []
+    if not os.path.isfile(os.path.join(kb_root, "paths.yaml")):
+        missing.append("paths.yaml")
+    if not os.path.isdir(os.path.join(kb_root, "memory")):
+        missing.append("memory/")
+    return missing
 
 
 def main(argv):
@@ -461,13 +531,26 @@ def main(argv):
             continue
         rest.append(a)
         i += 1
+    explicit_root = bool(rest)
     kb_root = os.path.expanduser(rest[0] if rest else DEFAULT_KB)
+    if explicit_root:
+        missing = missing_root_parts(kb_root)
+        if missing:
+            print("kb-search: %s 不是知识库根（缺 %s）——位置参数只接受库根，别传项目目录或临时路径"
+                  % (kb_root, "、".join(missing)), file=sys.stderr)
+            return 2
     cards_dir = os.path.join(kb_root, CARD_DIR)
 
+    rebuild_failed = False
     if "--rebuild" in argv:
-        code = rebuild_cards(kb_root)
-        print("# 卡片已重建" if code == 0 else "# 卡片重建失败（退出码 %d）：python3 %s %s"
-              % (code, os.path.join(os.path.dirname(__file__), "kb-card.py"), kb_root), file=sys.stderr)
+        code, tail = rebuild_cards(kb_root)
+        if code == 0:
+            print("# 卡片已重建", file=sys.stderr)
+        else:
+            rebuild_failed = True
+            print("# 卡片重建失败（退出码 %d）：python3 %s %s%s"
+                  % (code, os.path.join(os.path.dirname(__file__), "kb-card.py"), kb_root,
+                     ("\n" + tail) if tail else ""), file=sys.stderr)
 
     missing, stale, version_bad = detect_stale(kb_root, cards_dir)
     if missing or stale or version_bad:
@@ -486,9 +569,11 @@ def main(argv):
             )
         else:
             # 自动补齐：卡片是纯生成物（排除同步），换设备后第一次检索就会建好
-            code = rebuild_cards(kb_root)
+            code, tail = rebuild_cards(kb_root)
             if code != 0:
-                print("# 卡片重建失败（退出码 %d），本次只有记忆结果、文档未参与检索" % code, file=sys.stderr)
+                rebuild_failed = True
+                print("# 卡片重建失败（退出码 %d），继续用现有卡片（可能过期）%s"
+                      % (code, ("\n" + tail) if tail else ""), file=sys.stderr)
             elif version_bad:
                 print("# %s → 已整库重建" % "，".join(parts), file=sys.stderr)
             else:
@@ -501,6 +586,10 @@ def main(argv):
         has_cards = False
     if not has_cards:
         print("# 无卡片索引：文档未参与检索（先跑 kb-card.py %s）" % kb_root, file=sys.stderr)
+    if rebuild_failed:
+        # 重建失败仍要出结果，但绝不装作可用：标明旧卡片 + 非 0 退出，让调用方去修
+        print("⚠ 卡片重建失败，%s" % ("以下结果来自旧卡片（可能过期）"
+                                      if has_cards else "以下结果只含记忆，文档未参与检索"))
 
     prim, sec = split_query(query)
     terms = prim + sec
@@ -517,7 +606,7 @@ def main(argv):
         else:
             seen = "、".join(list(table)[:6])
             print("未命中：%d 个词在库中出现过（%s），但没有一篇达到相关阈值" % (len(table), seen))
-        return 0
+        return 1 if rebuild_failed else 0
     if rows:
         level, detail = grade_hits(rows, prim, sec, query)
         print("命中 %d 篇（关键词：%s）" % (len(rows), query))
@@ -543,14 +632,14 @@ def main(argv):
                 break
         if summary:
             print("   摘要：%s" % summary.replace("\n", " "))
-        for line, text in snippets(os.path.join(kb_root, card["doc"]), terms, kb_root):
+        for line, text in snippets(os.path.join(kb_root, card["doc"]), prim, sec):
             print("   L%d: %s" % (line, text))
     if memories:
         print("")
         print("相关记忆 %d 条" % len(memories))
         for it in memories:
             print("- %s%s" % (it["rel"], (" — " + it["desc"]) if it["desc"] else ""))
-    return 0
+    return 1 if rebuild_failed else 0
 
 
 if __name__ == "__main__":

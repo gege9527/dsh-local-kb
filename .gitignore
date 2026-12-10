@@ -29,6 +29,7 @@ Thumbs.db
 # 本地汇报材料（不进仓库）
 BRIEF.md
 REPORT.md
+面向 AI 编程的长期记忆存储插件研究.md
 
 # python 缓存（技能 tools/ 跑起来会生成）
 __pycache__/

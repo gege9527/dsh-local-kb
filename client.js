@@ -100,7 +100,9 @@ window.__ModuleLoader__.load({
       test: isZh() ? '测试链接' : 'Test Link',
       testing: isZh() ? '测试中…' : 'Testing…',
       syncNow: isZh() ? '上传到云端' : 'Upload',
-      syncTimeout: isZh() ? '上传超时（30 秒）' : 'Upload timed out (30s)',
+      syncTimeout: isZh() ? '请求超时（后台可能仍在执行，稍后刷新状态）' : 'Request timed out (may still be running; refresh later)',
+      syncFailed: isZh() ? '上传失败（无详情）' : 'Upload failed (no details)',
+      downloadFailed: isZh() ? '下载失败（无详情）' : 'Download failed (no details)',
       syncing: isZh() ? '上传中…' : 'Uploading…',
       syncOk: isZh() ? '上传完成' : 'Upload complete',
       download: isZh() ? '从云端下载' : 'Download',
@@ -145,6 +147,8 @@ window.__ModuleLoader__.load({
       checkNever: isZh() ? '尚未校验（写入知识库后自动运行）' : 'not checked yet (runs after a KB write)',
       overviewTitle: isZh() ? '知识库内容' : 'What is in the KB',
       loading: isZh() ? '加载中…' : 'Loading…',
+      loadFailed: isZh() ? '状态读取失败：' : 'Failed to load state: ',
+      retry: isZh() ? '重试' : 'Retry',
     }
 
     function fmtTime(iso) {
@@ -159,12 +163,20 @@ window.__ModuleLoader__.load({
 
     // ---- tiny fetch helpers -------------------------------------------------
     function getJson(url) {
-      return fetch(url, { cache: 'no-store' }).then(function (r) { return r.json() })
+      return fetch(url, { cache: 'no-store' }).then(function (r) {
+        // 401 / 404 时服务端回的是 HTML 或空体：直接 r.json() 抛「Unexpected token」，
+        // 真正的「未登录 / 路由没注册」被埋掉，页面只剩一个假死。
+        if (!r.ok) throw new Error('HTTP ' + r.status)
+        return r.json()
+      })
     }
-    function postJson(url, body) {
-      // 30s 超时：WebDAV 大目录首次建链可能慢，但绝不永久卡「同步中」。
-      var controller = typeof AbortController !== 'undefined' ? new AbortController() : null
-      var timer = controller ? setTimeout(function () { controller.abort() }, 30000) : null
+    function postJson(url, body, timeoutMs) {
+      // 默认 30s：短请求（测试链接、保存设置）不能永久转圈。
+      // 长任务传 0 —— 服务端不感知客户端取消，abort 只让用户看到「失败」，
+      // 后台其实还在传（还会把状态记成 ok），下一次点击又与它并发。
+      var limit = typeof timeoutMs === 'number' ? timeoutMs : 30000
+      var controller = typeof AbortController !== 'undefined' && limit > 0 ? new AbortController() : null
+      var timer = controller ? setTimeout(function () { controller.abort() }, limit) : null
       return fetch(url, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -182,6 +194,11 @@ window.__ModuleLoader__.load({
           return data
         })
       }).finally(function () { if (timer) clearTimeout(timer) })
+    }
+
+    // 长任务（上传 / 下载 / 迁移）：不带前端超时，等它真的结束。
+    function postJsonLong(url, body) {
+      return postJson(url, body, 0)
     }
 
     /* =====================================================================
@@ -219,16 +236,25 @@ window.__ModuleLoader__.load({
       function openKbRoot() {
         // 官方 open-in-app/open：用默认应用打开知识库目录（document-relative 路径）
         if (!info || !info.kbRoot) return
+        // app id 由 DSH catalog 按平台解析：Win 没有 finder 条目，硬编码会直接失败。
+        var opener = typeof navigator !== 'undefined' && /win/i.test(navigator.platform) ? 'explorer' : 'finder'
         fetch('open-in-app/open', {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ app: 'finder', path: info.kbRoot }),
+          body: JSON.stringify({ app: opener, path: info.kbRoot }),
         }).then(function (r) {
-          showNotice(r.ok ? 'ok' : 'error', r.ok ? T.opened : T.openFailed)
-        }).catch(function () { showNotice('error', T.openFailed) })
+          if (r.ok) { showNotice('ok', T.opened); return }
+          // 4xx 带 {code,message}：把原因显示出来，别只弹「打开失败」。
+          return r.text().then(function (body) {
+            var reason = ''
+            try { var data = JSON.parse(body); reason = (data && (data.message || data.code)) || '' } catch (e) { reason = '' }
+            showNotice('error', T.openFailed + (reason ? '：' + reason : ''))
+          })
+        }).catch(function (e) { showNotice('error', T.openFailed + (e && e.message ? '：' + e.message : '')) })
       }
 
       var [info, setInfo] = useState(null)
+      var [loadError, setLoadError] = useState('')   // 401 / 路由缺失时不能永远停在「加载中…」
       var [url, setUrl] = useState('')
       var [user, setUser] = useState('')
       var [pw, setPw] = useState('')
@@ -289,7 +315,8 @@ window.__ModuleLoader__.load({
         if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(T.confirmRelocate)) return
         setRelocateBusy('move')
         setRelocateError('')
-        postJson(API_RELOCATE, { parent: parent }).then(function (r) {
+        // 复制整库 + 双份 sha256 校验可能几分钟：不带前端超时（服务端也不感知取消）。
+        postJsonLong(API_RELOCATE, { parent: parent }).then(function (r) {
           if (r && r.ok) {
             showNotice('ok', T.relocateOk + (r.legacyDir ? T.relocateOkOld + r.legacyDir : ''))
             setRelocating(false)
@@ -317,8 +344,12 @@ window.__ModuleLoader__.load({
               setAutoSync(data.settings.autoSync === true)
             }
           }
+          setLoadError('')
           return data
-        }).catch(function () { /* 状态读取失败静默降级：不打扰用户，等下次轮询重试 */ })
+        }).catch(function (e) {
+          // 静默降级的代价是页面永远显示「加载中…」，用户以为插件坏了。
+          setLoadError(e && e.message ? e.message : String(e))
+        })
       }
 
       function loadCredentials() {
@@ -423,7 +454,7 @@ window.__ModuleLoader__.load({
         if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(T.confirmUpload)) return
         setBusy('sync')
         clearNotice()
-        postJson(API_SYNC, {}).then(function (r) {
+        postJsonLong(API_SYNC, {}).then(function (r) {
           if (r && r.ok) {
             var extra = []
             if (r.pushed > 0) extra.push(T.pushed.replace('{n}', r.pushed))
@@ -431,7 +462,7 @@ window.__ModuleLoader__.load({
             if (r.failedDeletes > 0) extra.push((isZh() ? r.failedDeletes + ' 个删除失败' : r.failedDeletes + ' delete failures'))
             showNotice('ok', T.syncOk + (extra.length ? '（' + extra.join('，') + '）' : ''))
           } else {
-            showNotice('error', (r && (r.reason || r.lastError)) || T.syncOk)
+            showNotice('error', (r && (r.reason || r.lastError)) || T.syncFailed)
           }
           if (r) setSyncState(r.state || {})
           refreshState()
@@ -448,12 +479,12 @@ window.__ModuleLoader__.load({
         if (typeof window !== 'undefined' && typeof window.confirm === 'function' && !window.confirm(T.confirmDownload)) return
         setBusy('download')
         clearNotice()
-        postJson(API_DOWNLOAD, {}).then(function (r) {
+        postJsonLong(API_DOWNLOAD, {}).then(function (r) {
           if (r && r.ok) {
             showNotice('ok', T.downloadOk + (r.written ? '（' + (isZh() ? '覆盖 ' + r.written + ' 个文件' : r.written + ' files') + '）' : ''))
           } else {
             var reason = (r && r.reason) || (r && r.failed && r.failed.length ? (isZh() ? r.failed.length + ' 个文件失败' : r.failed.length + ' failed') : '')
-            showNotice('error', reason || T.downloadOk)
+            showNotice('error', reason || T.downloadFailed)
           }
           refreshState()
         }).catch(function (e) {
@@ -536,7 +567,9 @@ window.__ModuleLoader__.load({
         onChange: function (e) {
           var next = e.target.checked
           setAutoSync(next)
-          postJson(API_SETTINGS, { autoSync: next, remoteDir: remoteDir })
+          // 只提交 autoSync：把「还没点保存」的 remoteDir 一起落盘，会把半截目录名写进设置，
+          // 下次上传推到错误目录。remoteDir 只由 saveConfig 负责。
+          postJson(API_SETTINGS, { autoSync: next })
             .then(function (r) {
               if (r && r.settings) setAutoSync(r.settings.autoSync === true)
             })
@@ -619,8 +652,14 @@ window.__ModuleLoader__.load({
           h('div', { className: 'dsh-lkb-card' },
             h('div', { className: 'dsh-lkb-label' }, T.kbLocation),
             h('div', { className: 'dsh-lkb-pathrow' },
-              h('span', { className: 'dsh-lkb-path' }, info ? info.kbRoot : (T.loading)),
-              h('button', { type: 'button', className: 'dsh-lkb-btn dsh-lkb-btn-outline', onClick: openKbRoot, disabled: !info }, T.openFolder)
+              h('span', { className: 'dsh-lkb-path' }, info ? info.kbRoot : (loadError ? T.loadFailed + loadError : T.loading)),
+              loadError && !info
+                ? h('button', {
+                    type: 'button',
+                    className: 'dsh-lkb-btn dsh-lkb-btn-outline',
+                    onClick: function () { setLoadError(''); refreshState() },
+                  }, T.retry)
+                : h('button', { type: 'button', className: 'dsh-lkb-btn dsh-lkb-btn-outline', onClick: openKbRoot, disabled: !info }, T.openFolder)
             ),
             !info || info.installed ? null : h('p', { className: 'dsh-lkb-desc' }, T.notInstalled),
 
@@ -662,13 +701,13 @@ window.__ModuleLoader__.load({
                   type: 'button',
                   className: 'dsh-lkb-btn dsh-lkb-btn-ghost',
                   onClick: checkRelocate,
-                  disabled: relocateBusy !== '' || !relocateParent.trim(),
+                  disabled: busy !== '' || relocateBusy !== '' || !relocateParent.trim(),
                 }, relocateBusy === 'check' ? '…' : T.checkPlan),
                 h('button', {
                   type: 'button',
                   className: 'dsh-lkb-btn dsh-lkb-btn-primary',
                   onClick: startRelocate,
-                  disabled: relocateBusy !== '' || !relocatePlan || !relocatePlan.ok,
+                  disabled: busy !== '' || relocateBusy !== '' || !relocatePlan || !relocatePlan.ok,
                 }, relocateBusy === 'move' ? '…' : T.startMove),
                 h('button', {
                   type: 'button',
@@ -701,8 +740,8 @@ window.__ModuleLoader__.load({
               h('button', { type: 'button', className: 'dsh-lkb-btn dsh-lkb-btn-ghost', onClick: doTest, disabled: busy !== '' }, busy === 'test' ? T.testing : T.test),
               h('button', { type: 'button', className: 'dsh-lkb-btn dsh-lkb-btn-ghost', onClick: clearConfig, disabled: busy !== '' }, busy === 'clear' ? '…' : T.clearConfig)),
             h('div', { className: 'dsh-lkb-row' },
-              h('button', { type: 'button', className: 'dsh-lkb-btn dsh-lkb-btn-primary', onClick: doUpload, disabled: busy !== '' }, busy === 'sync' ? T.syncing : T.syncNow),
-              h('button', { type: 'button', className: 'dsh-lkb-btn dsh-lkb-btn-ghost', onClick: doDownload, disabled: busy !== '' }, busy === 'download' ? T.downloading : T.download)),
+              h('button', { type: 'button', className: 'dsh-lkb-btn dsh-lkb-btn-primary', onClick: doUpload, disabled: busy !== '' || relocateBusy !== '' }, busy === 'sync' ? T.syncing : T.syncNow),
+              h('button', { type: 'button', className: 'dsh-lkb-btn dsh-lkb-btn-ghost', onClick: doDownload, disabled: busy !== '' || relocateBusy !== '' }, busy === 'download' ? T.downloading : T.download)),
             statusEl,
             noticeEl)
         )

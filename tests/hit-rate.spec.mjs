@@ -26,6 +26,8 @@ const write = (rel, text) => {
   fs.writeFileSync(abs, text)
 }
 const doc = (title, body) => ['---', 'title: "' + title + '"', 'type: doc', '---', '', body].join('\n')
+// 库根前置：显式传库路径时 kb-search 会校验 paths.yaml，夹具补齐。
+write('paths.yaml', '')
 
 // docs
 write('docs/DSH/publish.md', doc('DSH 第 7 章 发布插件', '把插件发布到 npm 的完整流程：改版本号、npm publish、校验 dist-tag。'))

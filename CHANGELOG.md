@@ -1,5 +1,119 @@
 # Changelog
 
+## 0.6.8 — 2026-12-10
+
+> 这一版主题是「静默失败」：都是不报错、直接给错误结论的路径。
+
+### apply_patch 接入知识库判定（P0）
+
+`apply_patch` 的路径写在补丁正文里（没有 `file_path`），而四道闸只认 `file_path`：
+写 KB 不进体检与自动同步、索引 200 行硬上限可绕过、`*** Delete File` 与 Move 到库外都不拦。
+新增 `patchPaths()` / `patchDelta()` / `patchWritesKb()`，`judgeKbDelete` 与 `judgeIndexWrite` 各加分支；
+`execWritesKb` 抽成导出的 `toolWritesKb()`（可以单测）。测试 `tests/apply-patch.spec.mjs`（9 条）。
+
+### 脚本的根校验与编码（P0）
+
+- **kb-check 只判 `isdir`**：传普通目录（插件仓库根）也打印「通过（0 警告）」exit 0，闸门等于失效。
+  现在要求 `paths.yaml` 与 `memory/MEMORY.md` 同时存在，缺即 errors / exit 1（JSON `ok=false`）。
+  与 `kb-add-project` / `kb-archive-project` 的「缺 paths.yaml 即拒绝」同口径。`tests/kb-check-root.spec.mjs`（21 条）。
+- **kb-archive-project 用 `errors="replace"` 读 + 整文件回写**：库里一篇 GBK 文档提到该项目，
+  归档时会被写成 U+FFFD，而备份 tar 不含它 —— 唯一的副本就这么没了。现在 strict 解码，
+  失败的文件不回写并列进「未改写（非 UTF-8）」报告。`tests/archive-encoding.spec.mjs`（19 条）。
+- **kb-search 显式库根不校验**：传不存在的路径会报「这个主题多半没入库」并 exit 0。现在缺库、缺 paths.yaml、
+  缺 memory/ 一律 stderr 说明 + exit 2。`tests/kb-search-guard.spec.mjs`（18 条）。
+
+### 同步与长任务（P0/P1）
+
+- **手动上传没走队列**：`handlers.sync` 直接调 `runSync`，`download` 也不排队。连点两次「立即同步」
+  就是两个 `syncRoot` 并发，模块级 `_confirmedDirs` 互相 clear、`fileMap` 后写覆盖先写。
+  新增 `enqueue()`：自动同步、手动上传、云端下载走同一条链；搬迁期间 `runSync` / `download` 直接跳过。
+- **前端 30 秒假超时**：大库首传（1547 文件 / 13MB）超 30s 就报红，服务端不感知取消、跑完还记 `ok`，
+  用户再点一次又与它并发。上传 / 下载 / 迁移改 `postJsonLong`（不设超时）；迁移与上传/下载按钮互斥；
+  `getJson` 判 `r.ok`；`refreshState` 失败不再静默，显示原因 + 重试；打开文件夹按平台选 app 并显示 4xx 原因；
+  `autoSync` 开关不再顺带把未保存的 `remoteDir` 落盘。
+
+### 注入（P1/P2）
+
+- **缓存只按 10 秒 TTL**：写完索引的下一步注入的还是旧内容，看起来像「写了没生效」，于是重复追加。
+  现在每步 `stat` 比对 mtime/size，文件删了也不再注入旧文本。`tests/inject-cache.spec.mjs`（3 条）。
+- **注入总量无预算**：单段 120 行 × 项目/父项目/全局三段 = 名义 360 行。新增 `INDEX_TOTAL_LINES=200`、
+  `INDEX_TOTAL_BYTES=20KB` 二次截断（项目段在前，先压末尾的全局段）。
+
+### 体检与搬迁（P1）
+
+- **预警线 = 截断线**：`NEAR_INJECT_LINES` 曾与注入上限同为 120 且判 `>`，121 行才提示，而 120 行就已截断 ——
+  告警永远晚于内容丢失。现在预警 110 且判 `>=`；audit 的 cap 断言改成「文档镜像注入，预警必须严格小于注入」的关系式，
+  不再死盯三个数字相等。
+- **kb-move 回滚按 `isdir(dst)` 反推**：`dst` 可能是前一条已 promotion 成功的目录，失败时会把别的项目搬错位。
+  现在只回滚登记过的成功条目。
+- **多项目 `--scan` 的引用改写**：`ref_files` 是 plan 期快照，前一次 rename 已把文件挪走就静默跳过，
+  结果依赖 `paths.yaml` 顺序。现在先把路径按所有 moves 重映射再读写。`tests/kb-move-rollback.spec.mjs`（16 条）。
+
+### 检索质量与同步开销（P1/P2）
+
+- **kb-search 记忆层用裸子串**：`oa` 命中 `oaid`/`caid`，`ai` 命中 `email`；卡片层有词边界、记忆层没有。
+  现在两侧同一判定（含片段打分与兜底扫描）。
+- **卡片重建失败假装可用**：吞掉子进程 stderr，继续用旧卡片打分且 exit 0。现在打 stderr 尾部、
+  标注「以下结果来自旧卡片（可能过期）」并 exit 1。
+- **同步遍历不剪枝**：`listFiles` 会 walk 进 `.kb-index/`（上千张卡）与 `.backup/`（整库快照）再逐个过滤。
+  现在目录级跳过；`overview` 数文档改限流并发 6。
+
+### 杂项
+
+- 兼容声明补 `0.2.3-alpha.4`。
+- `runKbCheck` 的注释改成与实际一致（以 JSON 的 errors/warns 为准，退出码只表达有无错误）。
+
+### 测试
+
+`npm test` 34 组全绿；新增 6 个 spec：apply-patch（9）、inject-cache（3）、kb-check-root（21）、
+archive-encoding（19）、kb-move-rollback（16）、kb-search-guard（18）。
+### P0 审计修复（tests/audit-p0.spec.mjs 基线）
+
+把 6 条「会静默给出错误答案」的行为固化成可复现断言（红=有 bug，绿=正确），并逐条修掉：
+
+- **体检退出码语义**：`kb-check.py` 只告警时曾打印「通过」却 `exit 2`，与技能铁律「退出码非 0 = 有错误」冲突。
+  现在 0 = 通过（警告见 `warns`），1 = 有错误；host 侧改从 JSON `warns` 判定 warn 状态（保留旧版 2 的兼容）。
+- **配置损坏不再静默回落**：`kb_common.resolve_root()` 只吞 `FileNotFoundError`；settings.json 损坏 / 不可读 /
+  父目录非绝对路径时向 stderr 报错并 `exit 2`，不再拿默认库跑出「这个主题没入库」的假答案。
+- **卡片名冲突**：`slug_of` 会把 `/`、`_`、`-` 折成同一个 slug，`docs/a/b.md` 与 `docs/a-b.md` 互相覆盖。
+  新增 `card_slugs()`：撞车的成员统一加内容哈希后缀；`CARD_VERSION` 7 → 8 触发一次整库重建。
+- **建档不再覆盖**：`kb-add-project.py` 目标文件已存在时拒绝（`exit 2`），确需重建加 `--force`。
+- **注入上限同源**：`references/memory.md` 的 80 行/8KB → 120 行/12KB，与 `inject.js` 的 `DEFAULT_INDEX_MAX_LINES` 一致；
+  `kb-check.py` 的预警线定在 110（必须严格小于截断点，见上文 0.6.8 的「预警线 = 截断线」）。
+- **门禁判据改路径化**：`touchesKb` 不再用 `includes('.local-kb')` 子串（注释里写一句、`.local-kb-fake` 都能放行），
+  改为用 `commandPathTokens` + `classifyPath` 判断真实路径是否落在库内。
+
+测试：`node tests/audit-p0.spec.mjs`（7 条断言，已并入 `npm test`）。
+
+### 搬迁安全（4 条，tests/relocate-safety.spec.mjs）
+
+- **设置写盘失败不再假成功**：`savePluginSettings` 返回 `{ ok, reason }`；写失败时搬迁删掉已复制的副本、内存根不动，
+  返回 `SETTINGS_FAILED`。旧代码用 `next.parent === null` 判失败 —— 该分支不可达（实测），写失败仍切内存根，
+  重启回落旧位置、两份库并存。
+- **搬迁期拒绝写入**：`tools.guard` 在 `relocating.state` 非空时拒绝一切 KB 写入。复制到 rename 之间写进旧库的内容
+  新库没有，切过去就丢；状态在 handler 第一个 await 之前置位，guard 是同步的，窗口能挡住。
+- **搬迁单飞**：并发第二次返回 `409 BUSY`，不再互相覆盖目标目录。
+- **复制校验比内容**：`measureTree({ hash: true })` 逐文件 sha256，同字节数不同内容不再放过。
+
+测试：`node tests/relocate-safety.spec.mjs`（8 条断言，已并入 `npm test`）。
+
+### 搬迁与同步性能（实测）
+
+- **搬迁排除生成物**：`.kb-index/`（1013 张卡 / 4 MB）与 `.backup/`（26 MB 回滚快照）不再复制。
+  实测 2567 文件 / 38.6 MB → 1546 文件 / 12.6 MB；预检报的也是实际复制量。
+- **同步无删除时跳过远端扫描**：只有「本地删过文件」或「没有基准（首次 / 换远端目录）」才 PROPFIND 全树；
+  日常改一篇笔记省掉一次全远端遍历。
+- **卡名映射缓存：实测后回滚**。读 166 KB 映射 0.39s vs 现场算 slug 0.34s —— 负优化，已撤回。
+
+### 检索片段定位（tests/snippet.spec.mjs）
+
+- `snippets()` 不再「从头扫、命中任一词就取前 3 行」：frontmatter 的 title/description 命中普通 bigram 后，
+  片段全落在 YAML 上（实测 8 条查询 55 个片段里 19 个 L≤8），AI 拿行号去读只能读到元数据。
+- 现在按「主词命中数×词长 + 辅助词」给正文每行打分取最高分，frontmatter 区不参与；
+  正文一次都不命中时才退回全文扫描（保证仍有片段）。
+- 实测：frontmatter 片段 19/55（35%）→ 1/54（1.9%）。
+
+
 ## 0.6.7 — 2026-11-25
 
 ### 技能路径按 DSH 标准

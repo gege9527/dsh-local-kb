@@ -14,7 +14,7 @@ import re
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from kb_common import CARD_DIR, CARD_VERSION, frontmatter, iter_docs, read_version, resolve_root, slug_of, version_path
+from kb_common import CARD_DIR, CARD_VERSION, card_slugs, frontmatter, iter_docs, read_version, resolve_root, version_path
 
 # 默认知识库根：与插件设置同源（<parent>/.local-kb，缺省 ~/.local-kb）
 DEFAULT_KB = resolve_root()
@@ -234,9 +234,11 @@ def main(argv):
     stale = 0
     written = 0
     expected = set()
-    for rel, full in iter_docs(kb_root):
+    docs = list(iter_docs(kb_root))
+    names = card_slugs([rel for rel, _ in docs])
+    for rel, full in docs:
         count += 1
-        slug = slug_of(rel) + ".md"
+        slug = names[rel] + ".md"
         expected.add(slug)
         path = os.path.join(out_dir, slug)
         # 增量：卡片不存在、比源文档旧、或格式版本变了才重写（旧实现每次全量重写 447 篇）。

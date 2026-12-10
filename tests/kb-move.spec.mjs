@@ -39,6 +39,8 @@ write('paths.yaml', [
 ].join('\n'))
 write('projects/alpha/alpha.md', '---\ntitle: alpha\nproject_id: alpha\ntype: code-project\n---\n\n## 这是什么\n\nalpha 项目\n')
 write('projects/web-lite/web-lite.md', '---\ntitle: 轻量 Web 版\nproject_id: web-lite\ntype: code-project\n---\n\n## 这是什么\n\nweb 项目\n')
+// 库根前置：kb-check 现在要求顶层 memory/MEMORY.md 存在（否则 exit 1，搬迁后的体检会报错）。
+write('memory/MEMORY.md', '# 全局\n')
 write('projects/web-lite/memory/MEMORY.md', '# Memory\n\n- [某结论](x.md) — 说明\n')
 write('projects/web-lite/memory/x.md', '---\nname: x\ndescription: 一条结论\ntype: reference\ncreated: 2026-01-01\nupdated: 2026-01-01\n---\n\n内容：web-lite 的结论\n')
 write('docs/ref.md', '---\ntitle: 引用\ntype: doc\nsource: 会话产出\ndate_added: "2026-01-01"\n---\n\n# 引用\n\n见 projects/web-lite/web-lite.md 与 projects/web-lite/memory/\n')

@@ -24,6 +24,9 @@ const RECHECK_MS = 10_000
  */
 export const DEFAULT_INDEX_MAX_LINES = 120
 export const DEFAULT_INDEX_MAX_BYTES = 12 * 1024
+/** 三段记忆索引合计的注入预算（单段上限 × 3 曾等于 360 行，每步都是这笔钱）。 */
+export const INDEX_TOTAL_LINES = 200
+export const INDEX_TOTAL_BYTES = 20 * 1024
 /** 索引文件大到这个程度就不读（不是记忆索引该有的体量）。 */
 const INDEX_READ_LIMIT = 1024 * 1024
 /** 地图里最多列几个项目 id / 文档目录名。 */
@@ -155,23 +158,30 @@ function pathExists(dir, cache) {
   return value
 }
 
-/** 带 mtime/size 缓存的同步读；读不到返回 undefined。 */
+/** 同步读：每步都 stat（一次 syscall），文件没变才复用上次内容。
+ *  旧实现是 10 秒纯 TTL —— 模型刚写完索引，下一步注入的还是写入前的内容，
+ *  看起来像「写了没生效」，于是重复追加同一行（索引越写越长）。 */
 function readCached(path, cache) {
-  const now = Date.now()
-  const hit = cache.get(path)
-  if (hit !== undefined && now - hit.at < RECHECK_MS) return hit.value
-  let value
+  let st
   try {
-    const st = statSync(path)
-    if (!st.isFile() || st.size > INDEX_READ_LIMIT) {
-      value = undefined
-    } else {
-      value = { text: readFileSync(path, 'utf8'), mtimeMs: st.mtimeMs, size: st.size }
-    }
+    st = statSync(path)
   } catch {
-    value = undefined
+    cache.delete(path) // 文件没了：不能拿旧内容继续注入
+    return undefined
   }
-  cache.set(path, { at: now, value })
+  const hit = cache.get(path)
+  if (hit !== undefined && hit.mtimeMs === st.mtimeMs && hit.size === st.size) return hit.value
+  let value
+  if (!st.isFile() || st.size > INDEX_READ_LIMIT) {
+    value = undefined
+  } else {
+    try {
+      value = { text: readFileSync(path, 'utf8'), mtimeMs: st.mtimeMs, size: st.size }
+    } catch {
+      value = undefined
+    }
+  }
+  cache.set(path, { at: Date.now(), value, mtimeMs: st.mtimeMs, size: st.size })
   return value
 }
 
@@ -320,7 +330,12 @@ export function memoryIndexText({
     )
   }
   header.push('')
-  return header.join('\n') + parts.join('\n\n')
+  // 每段 120 行只是「单段」上限：项目 + 父项目 + 全局三段拼起来没有总量限制，
+  // 极端时每步要付 3 倍。这里按总量再截一次（项目段在前，先被压掉的是末尾的全局段）。
+  const text = header.join('\n') + parts.join('\n\n')
+  const total = truncateIndex(text, INDEX_TOTAL_LINES, INDEX_TOTAL_BYTES)
+  if (!total.cut) return text
+  return total.text + '\n（注入总量超上限，已截断；先压缩索引再追加）'
 }
 
 /**

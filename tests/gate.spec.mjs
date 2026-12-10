@@ -126,6 +126,13 @@ check('逃生门 grep /', (await runPre('bash', { command: 'grep -r foo /' })).k
 check('逃生门无提醒', hasReminder(await runPost('read', { file_path: '/etc/hosts' }, a5)), false)
 delete process.env.DSH_LOCAL_KB_ENFORCE
 
+// ============ ⑧ glob 通配符尾斜杠不是根路径（2026-12-09 回归：smali*/ 被判成全盘搜索） ============
+const a6 = { session: { id: 's6' } }
+check('glob 尾斜杠 smali* 不误拦', (await runPre('bash', { command: 'grep -rli "vip" smali*/ 2>/dev/null | wc -l' }, a6)).kind, 'allow')
+check('glob 尾斜杠 build? 不误拦', (await runPre('bash', { command: 'grep -rn x build?/ 2>/dev/null' }, a6)).kind, 'allow')
+check('glob 尾斜杠 [abc]* 不误拦', (await runPre('bash', { command: 'grep -rn x [abc]*/ 2>/dev/null' }, a6)).kind, 'allow')
+check('glob 之后真根路径 / 仍 deny', (await runPre('bash', { command: 'grep -rn x / ' }, a6)).kind, 'deny')
+
 console.log(results.join('\n'))
 console.log('---- ' + pass + ' passed, ' + fail + ' failed ----')
 process.exit(fail > 0 ? 1 : 0)

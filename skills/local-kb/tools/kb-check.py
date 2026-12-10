@@ -8,9 +8,8 @@
         --write  与 --fix 同用才真正写入：只追加缺失的指针行，不改已有行
 
 退出码:
-    0 = 全部通过
+    0 = 通过（可能带警告：看输出或 --json 的 warns，建议修但不阻塞写入）
     1 = 有错误（写入方不得声称成功）
-    2 = 仅警告
 
 检查:
     记忆  frontmatter 五字段 / type 枚举 / name 与文件名一致 / 无 title|project_id
@@ -39,8 +38,12 @@ SOFT_LINES, SOFT_KB = 150, 20
 HARD_LINES, HARD_KB = 200, 25
 # 索引行钩子上限：超过就是把内容写回索引（one short hook + link）。
 HOOK_MAX_CHARS = 24
-# 注入上限默认 120 行（inject.js DEFAULT_INDEX_MAX_LINES）；到 100 行就该提醒归档。
-NEAR_INJECT_LINES = 100
+# 注入上限 = 内容真的被截掉的点（inject.js 的 truncateIndex 在 120 行就切）。
+# 预警线必须严格早于它：等 120 行才提醒时截断已经发生，告警永远滞后于内容丢失。
+# 所以拆成两个数：INJECT_MAX_LINES 只用于文案（与 inject.js 同源），
+# NEAR_INJECT_LINES 是预警线，110 < 120，留 10 行缓冲让人来得及归档。
+INJECT_MAX_LINES = 120
+NEAR_INJECT_LINES = 110
 # 索引指针行「- [描述](目标.md)」与二级小节标题「## name」
 # 左右方括号拆开拼：技能严禁 Obsidian wikilink 语法，源码里连写两个左括号会被测试拦下。
 _LB, _RB = r"\[", r"\]"
@@ -286,7 +289,8 @@ def check_memory_dir(d):
         errors.append("记忆索引超硬上限(%d 行/%d B，限 %d/%dKB): %s —— 先压缩再追加" % (idx_lines, idx_bytes, HARD_LINES, HARD_KB, rel_d))
     elif idx_lines > SOFT_LINES or idx_bytes > SOFT_KB * 1024:
         warns.append("记忆索引超软上限(%d 行/%d B，限 %d/%dKB): %s —— 建议压缩" % (idx_lines, idx_bytes, SOFT_LINES, SOFT_KB, rel_d))
-    if idx_lines > NEAR_INJECT_LINES:
+    # >= 而不是 >：正好 110 行就已经是预警线，不能等到再多一行才开口。
+    if idx_lines >= NEAR_INJECT_LINES:
         index_near_inject_cap.append("%s(%d 行)" % (rel_d, idx_lines))
     # 索引行 = 一行钩子 + 链接：钩子写长等于把笔记内容渗漏回索引。
     # 收集 (行号, 字数)：告警要能直接指到 MEMORY.md 的行，否则没人愿意去数 11 行。
@@ -457,16 +461,32 @@ ARGV = [a for a in sys.argv[1:] if not a.startswith("--")]
 JSON_MODE = "--json" in sys.argv[1:]
 FIX_MODE = "--fix" in sys.argv[1:]
 WRITE_MODE = "--write" in sys.argv[1:]
+
+
+def fail_root(msg):
+    """库根不可用：JSON / 纯文本都只报这一条并退出 1 —— 闸门失败要一眼看清原因。"""
+    if JSON_MODE:
+        print(json.dumps({"ok": False, "errors": [msg], "warns": [], "stats": {}}, ensure_ascii=False))
+    else:
+        print("kb-check: " + msg)
+    sys.exit(1)
+
+
 KB = os.path.abspath(os.path.expanduser(ARGV[0] if ARGV else DEFAULT_KB))
+if not os.path.isdir(KB):
+    fail_root("KB_ROOT 不存在: %s" % KB)
+# 目录存在 ≠ 是知识库：paths.yaml 是项目登记表，memory/MEMORY.md 是全局记忆索引。
+# 任一缺失说明传错了目录（把插件仓库根当库根传进来就是这样），必须硬失败：
+# 否则它一声不响地打印「通过（0 警告）」exit 0，写入方会以为库是好的，闸门形同虚设。
+# 与 kb-add-project.py / kb-archive-project.py 的「缺 paths.yaml 即拒绝」同口径。
+KB_REQUIRED = ("paths.yaml", "memory/MEMORY.md")
+missing_kb = [name for name in KB_REQUIRED
+              if not os.path.isfile(os.path.join(KB, *name.split("/")))]
+if missing_kb:
+    fail_root("不是知识库根（缺 %s）: %s" % ("、".join(missing_kb), KB))
 SRC_PATHS = project_source_paths()
 PROJECT_ROOT_ROOT = os.path.join(KB, "projects")
 GLOBAL_MEM_ROOT = os.path.join(KB, "memory")
-if not os.path.isdir(KB):
-    if JSON_MODE:
-        print(json.dumps({"ok": False, "errors": ["KB_ROOT 不存在: %s" % KB], "warns": [], "stats": {}}, ensure_ascii=False))
-    else:
-        print("kb-check: KB_ROOT 不存在: %s" % KB)
-    sys.exit(1)
 
 # 记忆目录清单（校验与 --fix 共用）
 mem_dirs = [GLOBAL_MEM_ROOT]
@@ -590,8 +610,9 @@ if index_long_hooks:
     warns.append("记忆索引钩子超长 %d 行（建议 ≤ %d 字，最长 %d 字）：%s%s —— 照行号把内容移回笔记"
                  % (len(spots), HOOK_MAX_CHARS, longest, "；".join(spots[:8]), more))
 if index_near_inject_cap:
-    warns.append("记忆索引接近注入上限（注入默认 %d 行）：%s —— 归档已完成的记忆"
-                 % (NEAR_INJECT_LINES, "、".join(index_near_inject_cap[:6])))
+    # 文案点明两个数：预警线已到，而截断线还没到 —— 现在归档还来得及。
+    warns.append("记忆索引已达预警线（≥ %d 行；注入 %d 行即截断）：%s —— 归档已完成的记忆"
+                 % (NEAR_INJECT_LINES, INJECT_MAX_LINES, "、".join(index_near_inject_cap[:6])))
 
 # 内容下限汇总：逐条会命中大量存量（见 check_doc 上方注释），合并成几条
 if page_what_short:
@@ -778,7 +799,8 @@ if JSON_MODE:
     if FIX_MODE:
         out["fix"] = [{"dir": rel_d, "files": [f for f, _ in items]} for rel_d, items in fix_report]
     print(json.dumps(out, ensure_ascii=False))
-    sys.exit(1 if errors else (2 if warns else 0))
+    # 警告不改变退出码：0 = 没有错误。warns 由调用方从 JSON 里读。
+    sys.exit(1 if errors else 0)
 
 print("kb-check @ %s" % KB)
 print("记忆目录 %d | 记忆 %d 条 | 文档 %d+%d 个" % (len([d for d in mem_dirs if os.path.isdir(d)]), mem_total, doc_total, proj_doc_total))
@@ -798,4 +820,4 @@ if errors:
     print("\n===== 未通过（%d 错误 / %d 警告）=====" % (len(errors), len(warns)))
     sys.exit(1)
 print("\n===== 通过（%d 警告）=====" % len(warns))
-sys.exit(2 if warns else 0)
+sys.exit(0)

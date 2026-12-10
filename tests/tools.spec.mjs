@@ -23,6 +23,10 @@ const write = (rel, text) => {
   fs.writeFileSync(abs, text)
 }
 
+// 库根前置：kb-search 现在拒绝「不是知识库根」的路径（缺 paths.yaml / memory 即 exit 2），
+// 夹具必须是一个最小合法库，否则验证到的是根校验而不是检索逻辑。
+write('paths.yaml', '')
+write('memory/MEMORY.md', '# 全局\n')
 write('docs/DSH/plugin.md', [
   '---',
   'title: "DSH 插件实战"',

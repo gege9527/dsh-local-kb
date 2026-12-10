@@ -14,7 +14,7 @@
  *
  * 零依赖、无构建：纯 ESM、node: builtins（node:https 发 WebDAV 请求）。
  */
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { constants as FS, existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync, writeFileSync } from 'node:fs'
 import { access, cp, mkdir, readFile, readdir, rename, rm, stat, writeFile } from 'node:fs/promises'
 import { execFile, spawn } from 'node:child_process'
@@ -187,6 +187,61 @@ export function isInside(root, path) {
   return kind !== 'outside' && kind !== 'unknown'
 }
 
+/* ===========================================================================
+ * apply_patch：DSH 主用的编辑工具，路径写在补丁正文里，没有 file_path。
+ * 不解析它，KB 写入就不进体检/同步，索引硬上限与「删除只归档」两条闸全部可绕过。
+ * ========================================================================= */
+const PATCH_FILE_LINE = /^\*\*\* (Add|Update|Delete) File: (.+)$/
+const PATCH_MOVE_LINE = /^\*\*\* Move to: (.+)$/
+
+/** 解析 apply_patch 的 input，按出现顺序返回 [{ op, path, moveTo }]。 */
+export function patchPaths(input) {
+  if (typeof input !== 'string' || input === '') return []
+  const out = []
+  let current
+  for (const line of input.split('\n')) {
+    const file = line.match(PATCH_FILE_LINE)
+    if (file !== null) {
+      current = { op: file[1].toLowerCase(), path: file[2].trim(), moveTo: undefined }
+      out.push(current)
+      continue
+    }
+    if (line.startsWith('*** End Patch')) {
+      current = undefined
+      continue
+    }
+    const move = line.match(PATCH_MOVE_LINE)
+    if (move !== null && current !== undefined) current.moveTo = move[1].trim()
+  }
+  return out.filter((item) => item.path !== '')
+}
+
+/** 补丁应用后的行数/字节增量：只数 +/- 行，够判「越界且变大」。 */
+export function patchDelta(input) {
+  const lines = String(input ?? '').split('\n')
+  let lineDelta = 0
+  let byteDelta = 0
+  for (const line of lines) {
+    if (line.startsWith('+') && !line.startsWith('+++')) {
+      lineDelta += 1
+      byteDelta += Buffer.byteLength(line.slice(1), 'utf8') + 1
+    } else if (line.startsWith('-') && !line.startsWith('---')) {
+      lineDelta -= 1
+      byteDelta -= Buffer.byteLength(line.slice(1), 'utf8') + 1
+    }
+  }
+  return { lineDelta, byteDelta }
+}
+
+/** apply_patch 的任一条目（含 Move to 目标）是否落在 KB 内。 */
+export function patchWritesKb(kbRoot, args) {
+  for (const item of patchPaths(args?.input)) {
+    if (isInside(kbRoot, expandHome(item.path))) return true
+    if (item.moveTo !== undefined && isInside(kbRoot, expandHome(item.moveTo))) return true
+  }
+  return false
+}
+
 /** 展开命令里的 ~ 与 $HOME（只做这两种，别的变量不猜）。 */
 export function expandHome(raw, home = homedir()) {
   if (raw === '~') return home
@@ -268,6 +323,23 @@ export function codeWritesKb(kbRoot, args) {
   return false
 }
 
+/** 一次工具调用是否写 KB（write/edit/str_replace/bash/run_code/apply_patch）。
+ *  导出给测试；线上由 apply 内的 execWritesKb 绑定「当前库根」（改位置后跟着走）。 */
+export function toolWritesKb(kbRoot, name, args) {
+  if (!args || typeof args !== 'object') return false
+  const tool = typeof name === 'string' ? name : ''
+  if (tool === 'apply_patch') return patchWritesKb(kbRoot, args)
+  const filePath = typeof args.file_path === 'string' ? args.file_path
+    : typeof args.path === 'string' ? args.path : undefined
+  if (FILE_WRITE_TOOLS.has(tool) && filePath !== undefined) return isInside(kbRoot, filePath)
+  if (tool === 'str_replace_editor'
+    && (args.command === 'create' || args.command === 'str_replace' || args.command === 'insert')
+    && filePath !== undefined) return isInside(kbRoot, filePath)
+  if (tool === 'bash') return bashWritesKb(kbRoot, args)
+  if (tool === 'run_code') return codeWritesKb(kbRoot, args)
+  return false
+}
+
 /* =========================================================================
  * 记忆索引上限：确定性拒绝（不是提醒）
  * -------------------------------------------------------------------------
@@ -333,6 +405,21 @@ function predictIndexText(tool, args, current) {
 /** 判定一次索引写入；返回拒绝理由，undefined = 放行。 */
 export function judgeIndexWrite(kbRoot, tool, args) {
   if (!args || typeof args !== 'object') return undefined
+  // apply_patch：路径在补丁正文里，可能一次改多个文件 —— 逐条目判定，用 +/- 行估算增量。
+  if (tool === 'apply_patch') {
+    const delta = patchDelta(args.input)
+    for (const item of patchPaths(args.input)) {
+      if (item.op === 'delete') continue
+      const cls = classifyPath(kbRoot, expandHome(item.path))
+      if (cls.kind !== 'memory-index') continue
+      const current = readIndexForGuard(cls.path)
+      if (current.lines === undefined) continue
+      const verdict = judgeIndexNumbers(current, cls.rel,
+        current.lines + delta.lineDelta, current.bytes + delta.byteDelta)
+      if (verdict !== undefined) return verdict
+    }
+    return undefined
+  }
   const target = typeof args.file_path === 'string' ? args.file_path
     : typeof args.path === 'string' ? args.path : undefined
   if (target === undefined) return undefined
@@ -343,9 +430,11 @@ export function judgeIndexWrite(kbRoot, tool, args) {
   const nextText = predictIndexText(tool, args, current)
   if (nextText === undefined) return undefined
 
-  const lines = indexLines(nextText)
-  const bytes = indexBytes(nextText)
-  // 行数或字节各自独立判：只拦住「既越界又在变大」的那一项。
+  return judgeIndexNumbers(current, cls.rel, indexLines(nextText), indexBytes(nextText))
+}
+
+/** 只判数字：行数或字节各自独立，只拦「既越界又在变大」的那一项。 */
+function judgeIndexNumbers(current, rel, lines, bytes) {
   const grewLines = current.lines === undefined ? false : lines > current.lines
   const grewBytes = bytes > current.bytes
   const overLines = current.lines !== undefined && lines > INDEX_HARD_LINES && grewLines
@@ -353,7 +442,7 @@ export function judgeIndexWrite(kbRoot, tool, args) {
   if (!overLines && !overBytes) return undefined
 
   const over = overLines ? `${lines} 行（上限 ${INDEX_HARD_LINES}）` : `${bytes} B（上限 ${INDEX_HARD_BYTES}）`
-  return `记忆索引 ${cls.rel} 写完后是 ${over}，超过硬上限。先把已有条目压缩或归档再追加；` +
+  return `记忆索引 ${rel} 写完后是 ${over}，超过硬上限。先把已有条目压缩或归档再追加；` +
     `压缩（让索引变短）的写入一律放行。`
 }
 
@@ -383,6 +472,17 @@ const deleteRefusal = (rel) => `知识库内容只归档不删除：${rel} 不�
 
 /** 判定一次删除类操作；返回拒绝理由，undefined = 放行。 */
 export function judgeKbDelete(kbRoot, tool, args) {
+  // apply_patch 的 Delete File / Move to 出界等价于 rm 与移出知识库：与 bash 同一条铁律。
+  if (tool === 'apply_patch') {
+    const inKb = (raw) => isInside(kbRoot, expandHome(raw))
+    for (const item of patchPaths(args?.input)) {
+      const removed = item.op === 'delete' || (item.moveTo !== undefined && !inKb(item.moveTo))
+      if (removed && inKb(item.path)) {
+        return deleteRefusal(classifyPath(kbRoot, expandHome(item.path)).rel ?? item.path)
+      }
+    }
+    return undefined
+  }
   if (tool !== 'bash' || typeof args?.command !== 'string') return undefined
   const cmd = args.command
   if (cmd === '' || cmd.length > 8192) return undefined
@@ -481,10 +581,18 @@ export function savePluginSettings(dshHome, patch) {
   try {
     mkdirSync(join(dshHome, 'local-kb'), { recursive: true })
     writeFileSync(join(dshHome, 'local-kb', SETTINGS_FILENAME), JSON.stringify(next, null, 2), 'utf8')
-  } catch {
-    // 设置写不进去也不影响本次会话
+  } catch (error) {
+    // 写不进去必须让调用方知道：搬迁时静默失败会导致「内存根切了、磁盘还是旧值」，
+    // 重启后回落旧位置，两份库并存。
+    return { ...next, ok: false, reason: String(error?.message ?? error) }
   }
-  return next
+  return { ...next, ok: true }
+}
+
+/** 去掉 savePluginSettings 的结果标记，只留设置字段（避免把 ok/reason 混进运行时设置）。 */
+export function settingsOf(result) {
+  const { ok, reason, ...settings } = result
+  return settings
 }
 
 /* =========================================================================
@@ -504,23 +612,43 @@ export function legacyDirOf(kbRoot, stamp = stampNow()) {
 }
 
 /** 递归统计文件数与总字节数（预检与校验都用它）。 */
-async function measureTree(dir) {
+/** 搬迁不复制的东西：卡片索引（检索时自动重建）与本地回滚快照（旧库仍保留）。 */
+const RELOCATE_EXCLUDE = new Set(['.kb-index', '.backup'])
+
+/** 相对 base 的第一段是否落在排除集；base 自身不排除。cp 的 filter 与 measureTree 共用。 */
+export function relocateExclude(base) {
+  return (full) => {
+    const rel = relative(base, full)
+    if (rel === '' || rel.startsWith('..')) return false
+    return RELOCATE_EXCLUDE.has(rel.split(sep)[0])
+  }
+}
+
+export async function measureTree(dir, { hash = false, exclude = null } = {}) {
   let files = 0
   let bytes = 0
+  // hash: 逐文件 sha256（含相对路径），搬迁校验用。预检不需要，保持快。
+  const digest = hash ? createHash('sha256') : null
   const walk = async (current) => {
     const entries = await readdir(current, { withFileTypes: true }).catch(() => [])
     for (const entry of entries) {
       const full = join(current, entry.name)
+      if (exclude !== null && exclude(full)) continue
       if (entry.isDirectory()) await walk(full)
       else if (entry.isFile()) {
         files += 1
         const info = await stat(full).catch(() => undefined)
         if (info) bytes += info.size
+        if (digest) {
+          digest.update(relative(dir, full).split(sep).join('/'))
+          digest.update('\u0000')
+          digest.update(await readFile(full).catch(() => Buffer.alloc(0)))
+        }
       }
     }
   }
   await walk(dir)
-  return { files, bytes }
+  return { files, bytes, digest: digest ? digest.digest('hex') : null }
 }
 
 /**
@@ -549,7 +677,10 @@ export async function precheckRelocate({ kbRoot, parent }) {
   if (target === resolve(kbRoot)) blockers.push('目标与当前位置相同')
   else if (isInside(kbRoot, target) || isInside(target, kbRoot)) blockers.push('目标与当前知识库重叠')
   if (!existsSync(join(kbRoot, 'paths.yaml'))) blockers.push('当前知识库缺少 paths.yaml，先确认库完整')
-  const plan = blockers.length === 0 ? await measureTree(kbRoot) : { files: 0, bytes: 0 }
+  // 计划里报的应当是「真正会复制的量」，排除项不算。
+  const plan = blockers.length === 0
+    ? await measureTree(kbRoot, { exclude: relocateExclude(kbRoot) })
+    : { files: 0, bytes: 0 }
   return { ok: blockers.length === 0, target, blockers, plan }
 }
 
@@ -564,11 +695,17 @@ export async function relocateCopy({ kbRoot, parent, onPhase }) {
   const incoming = target + '.incoming-' + stampNow()
   try {
     onPhase?.('copying')
-    await cp(kbRoot, incoming, { recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true })
+    // 卡片索引与备份快照不进副本：前者检索时重建，后者旧库还在，复制只是浪费 30 MB。
+    const skipSource = relocateExclude(kbRoot)
+    await cp(kbRoot, incoming, {
+      recursive: true, errorOnExist: true, force: false, verbatimSymlinks: true,
+      filter: (src) => !skipSource(src),
+    })
     onPhase?.('verifying')
-    const source = await measureTree(kbRoot)
-    const copied = await measureTree(incoming)
-    if (source.files !== copied.files || source.bytes !== copied.bytes) {
+    const source = await measureTree(kbRoot, { hash: true, exclude: skipSource })
+    const copied = await measureTree(incoming, { hash: true, exclude: relocateExclude(incoming) })
+    // 只比文件数与总字节会放过「长度相同但内容损坏」的副本；搬迁是数据搬移，必须比内容。
+    if (source.files !== copied.files || source.bytes !== copied.bytes || source.digest !== copied.digest) {
       throw new Error('校验不一致：源 ' + source.files + ' 文件 / ' + source.bytes + ' B，副本 ' +
         copied.files + ' 文件 / ' + copied.bytes + ' B')
     }
@@ -927,9 +1064,12 @@ export async function syncRoot({ kbRoot, url, user, password, previousMap, remot
   })
 
   // 阶段三：远端镜像 —— 远端有、本地没有的一律删除（本地什么样，远端什么样）。
-  const remote = await listRemote({ base, auth })
+  // 只有「本地删过文件」或「还没有基准（首次 / 换了远端目录）」时才需要扫远端：
+  // 单写者假设下，新增与修改不会在远端留下孤儿，无删除时全树 PROPFIND 是纯开销。
+  const needRemoteScan = removedLocally.length > 0 || previous.size === 0
+  const remote = needRemoteScan ? await listRemote({ base, auth }) : new Set()
   const local = new Set(now.keys())
-  const stale = [...remote].filter((rel) => !local.has(rel))
+  const stale = needRemoteScan ? [...remote].filter((rel) => !local.has(rel)) : []
   const deleted = []
   const failedDeletes = []
   await mapLimit(stale, 4, async (rel) => {
@@ -1007,9 +1147,12 @@ async function listFiles(root) {
     const entries = await readdir(dir, { withFileTypes: true }).catch(() => [])
     for (const entry of entries) {
       const full = join(dir, entry.name)
-      if (entry.isDirectory()) await walk(full)
-      else if (entry.isFile()) {
-        const rel = relative(root, full).split(sep).join('/')
+      const rel = relative(root, full).split(sep).join('/')
+      if (entry.isDirectory()) {
+        // 目录级剪枝：.kb-index/（上千张卡）与 .backup/（整库快照）根本不进。
+        // 旧实现会 walk 进去，再把每个文件逐个正则过滤 —— 白跑几千次。
+        if (!isSyncExcluded(rel + '/')) await walk(full)
+      } else if (entry.isFile()) {
         if (!isSyncExcluded(rel)) out.push(rel)
       }
     }
@@ -1170,11 +1313,31 @@ export function apply(ctx, _config = {}) {
     ctx.logger?.warn?.('local-kb: 包内 skills/local-kb 缺失，技能将不可用（检查 package.json files 与发布产物）')
   }
 
+  /** 搬迁状态：null = 空闲；非 null = { phase, startedAt }。API handler 与写入闸共用。 */
+  const relocating = { state: null }
+
+  /** 这次工具调用是否会写 KB（write/edit/str_replace/bash/run_code）。 */
+  const execWritesKb = (exec) => {
+    try {
+      return toolWritesKb(currentRoot(), exec?.name, exec?.arguments)
+    } catch {
+      return false
+    }
+  }
+
   // ---- 记忆索引硬上限：ctx.tools.guard（同步、单调拒绝） ----
   // 200 行 / 25KB 之前只写在 AGENTS.md 和 kb-check.py 里，模型写超了也能落盘。
   // guard 在写入前同步判定，只拦「越界且变大」，压缩写入照常放行。
   if (typeof ctx.tools?.guard === 'function') {
-    ctx.tools.guard(kbGuard(currentRoot, { indexCap: FIXED.indexCap }))
+    const core = kbGuard(currentRoot, { indexCap: FIXED.indexCap })
+    ctx.tools.guard((exec) => {
+      // 搬迁期间拒绝一切 KB 写入：复制到 rename 之间写进旧库的内容，新库没有，切过去就丢。
+      // 状态在 handler 的第一个 await 之前置位，guard 是同步的，所以这个窗口能挡住。
+      if (relocating.state !== null && execWritesKb(exec)) {
+        return '知识库正在迁移（' + relocating.state.phase + '），暂不接受写入；迁移完成后再写'
+      }
+      return core(exec)
+    })
   }
 
   // ---- 每轮注入：记忆索引 + 知识地图（systemPrompt.context） ----
@@ -1324,8 +1487,17 @@ export function apply(ctx, _config = {}) {
   }
 
   function enqueueSync(trigger) {
-    syncChain = syncChain.then(() => runSync({ trigger }))
-    return syncChain
+    return enqueue(() => runSync({ trigger }))
+  }
+
+  /** 串行队列：自动同步、手动上传、云端下载、搬迁都排进同一条链。
+   *  以前只有 auto 走链，handlers.sync 直接调 runSync —— 用户连点两次「立即同步」
+   *  就会两个 syncRoot 并发，模块级 _confirmedDirs 互相 clear、fileMap 后写覆盖先写。
+   *  链上的失败不打断后续（每个任务自己把状态落盘），所以用 then(task, task)。 */
+  function enqueue(task) {
+    const run = syncChain.then(task, task)
+    syncChain = run.then(() => {}, () => {})
+    return run
   }
 
   /** 定位插件自带的 kb-check.py（随技能副本一起发布）。 */
@@ -1335,8 +1507,8 @@ export function apply(ctx, _config = {}) {
   }
 
 /** kb-check.py 校验：技能铁律「写入后必跑校验」的 hook 兜底 —— AI 忘记跑时插件补跑。
- *  fire-and-forget；判定完全依赖**退出码**（脚本语义：0=通过，1=错误，2=警告），
- *  绝不解析输出文本（"警告"字样可能出现在"0 警告"这类正常行里）。
+ *  fire-and-forget。错误/警告的判定以 JSON 的 errors/warns 为准（退出码 0=通过、1=错误、
+ *  2=旧版脚本的警告值，保留兼容），绝不解析人类可读文本（"警告"字样可能出现在"0 警告"里）。
  *  execFile 对非 0 退出码会 reject 且吞掉 stdout，故用 spawn+手动收集两路输出来精确取码。 */
 async function runKbCheck() {
   const script = kbCheckScript()
@@ -1345,13 +1517,18 @@ async function runKbCheck() {
   try {
     // --json：结构化拿错误/警告/统计，页面据此分项目展示，不解析人类可读文本
     const result = await runKbCheckProcess(python, script, currentRoot(), ['--json'])
-    const status = result.code === 0 ? 'ok' : result.code === 2 ? 'warn' : 'failed'
     let parsed
     try {
       parsed = JSON.parse(String(result.out).trim().split('\n').filter(Boolean).pop())
     } catch {
       parsed = undefined
     }
+    // kb-check 的退出码只表达「有没有错误」（0/1）；警告从 JSON 的 warns 读。
+    // code 2 是旧版脚本的兼容值，遇到时仍按警告处理。
+    const warnCount = Array.isArray(parsed?.warns) ? parsed.warns.length : 0
+    const status = result.code === 2 ? 'warn'
+      : result.code === 0 ? (warnCount > 0 ? 'warn' : 'ok')
+        : 'failed'
     const errors = Array.isArray(parsed?.errors) ? parsed.errors.slice(0, 5) : []
     const warns = Array.isArray(parsed?.warns) ? parsed.warns.slice(0, 5) : []
     await syncState.record({
@@ -1402,6 +1579,11 @@ function runKbCheckProcess(python, script, kbRoot, extraArgs = []) {
 /** 真正的同步执行体：读凭据 → 同步 → 记录状态。任何失败只落状态，不抛。 */
   async function runSync({ trigger }) {
     try {
+      // 搬迁进行中：复制→改名之间读旧路径、写新路径会串库。入队时还不算数，
+      // 执行时再判一次（relocate 会先 awaitSync，但排在其后的任务仍可能撞上）。
+      if (relocating.state !== null) {
+        return { ok: false, skipped: true, reason: '知识库正在迁移，同步已跳过', state: syncState.snapshot() }
+      }
       // 校验永远不阻塞同步：kb-check 只记录状态供设置页展示。
       // auto（写入后）必跑一次校验（技能铁律「写入后必校验」），与是否上传无关；
       // manual（设置页立即同步）跳过，避免用户主动上传时被全库扫描拖慢。
@@ -1472,32 +1654,8 @@ function runKbCheckProcess(python, script, kbRoot, extraArgs = []) {
   ctx.on('tools/result', (exec, result) => {
     try {
       // 注意：这里不判 autoSync。写入后必须体检（技能铁律），是否上传由 runSync 决定。
-      if (!exec || !exec.arguments || typeof exec.arguments !== 'object') return
       if (result && result.isError) return // 只同步写入成功的调用
-      const args = exec.arguments
-      const tool = typeof exec.name === 'string' ? exec.name : ''
-      const filePath = typeof args.file_path === 'string' ? args.file_path
-        : typeof args.path === 'string' ? args.path
-          : undefined
-
-      // 写工具判定：
-      //  - write/edit/str_replace/insert 有 file_path 且落在 KB_ROOT 内；
-      //  - str_replace_editor 的 create/str_replace/insert 走 args.path；
-      //  - bash：命令里有写动作且目标在 KB_ROOT 内（无变化零成本）；
-      //  - run_code：代码里有 fs 写调用且路径在 KB_ROOT 内（PTC 直写，绕过写工具）。
-      let isKbWrite = false
-      if (FILE_WRITE_TOOLS.has(tool) && filePath !== undefined) {
-        isKbWrite = isInside(currentRoot(), filePath)
-      } else if (tool === 'str_replace_editor'
-        && (args.command === 'create' || args.command === 'str_replace' || args.command === 'insert')
-        && filePath !== undefined) {
-        isKbWrite = isInside(currentRoot(), filePath)
-      } else if (tool === 'bash' && bashWritesKb(currentRoot(), args)) {
-        isKbWrite = true
-      } else if (tool === 'run_code' && codeWritesKb(currentRoot(), args)) {
-        isKbWrite = true
-      }
-      if (!isKbWrite) return
+      if (!execWritesKb(exec)) return
 
       // 技能纪律「写入后必校验 + 写入即同步」的 hook 兜底：一次防抖窗口内
       // 同步 + 校验并行 fire-and-forget，失败只落状态，绝不阻塞对话。
@@ -1554,9 +1712,17 @@ function runKbCheckProcess(python, script, kbRoot, extraArgs = []) {
       return st
     }
 
-    /** 路径是否落在 KB（含 ~/.local-kb 简写兜底）。 */
-    const touchesKb = (s) => typeof s === 'string' && s !== '' &&
-      (s.includes(currentRoot()) || (currentRoot().includes('.local-kb') && s.includes('.local-kb')))
+    /** 字符串里是否有真实路径落在 KB 内。
+     *  旧实现用 includes('.local-kb') 子串判：注释里写一句、或 --exclude-dir=.local-kb-fake
+     *  都会让门禁误以为「查过知识库」而放行，等于把唯一硬闸变成可注释掉的装饰。 */
+    const touchesKb = (s) => {
+      if (typeof s !== 'string' || s === '') return false
+      for (const raw of commandPathTokens(s)) {
+        if (isInside(currentRoot(), expandHome(raw))) return true
+      }
+      // 变量拼出来的完整库路径判不出来时，只有完整根路径出现才算（比子串严格）
+      return s.includes(currentRoot())
+    }
 
     /** 记录 KB 认知：kbChecked 必置；路径真实碰过记忆区才置 memoryChecked。 */
     const noteKbHit = (st, s) => {
@@ -1571,10 +1737,12 @@ function runKbCheckProcess(python, script, kbRoot, extraArgs = []) {
       const m = cmd.match(/\b(?:grep|rg)\b[^|;&\n]*/)
       return m ? m[0] : ''
     }
-    /** 搜索段内的全部显式目标（绝对路径 token + workdir），KB 内目标不算。 */
+    /** 搜索段内的全部显式目标（绝对路径 token + workdir），KB 内目标不算。
+     *  lookbehind 排除 glob 元字符（* ? ] }）：通配符后紧跟的斜杠不是根路径。
+     *  2026-12-09 实测：`grep -rli "vip" smali*` 再跟斜杠的写法被当成 /，正常搜索直接被 deny。 */
     const bashTargets = (cmd, args) => {
       const out = []
-      const toks = cmd.match(/(?<![A-Za-z0-9_.-])(?:~(?:\/|(?=[\s"'`|&;<>()]|$))|\/)(?!\/)[^\s"'`|&;<>()]*/g) || []
+      const toks = cmd.match(/(?<![A-Za-z0-9_.\-?*\]}])(?:~(?:\/|(?=[\s"'`|&;<>()]|$))|\/)(?!\/)[^\s"'`|&;<>()]*/g) || []
       for (const t of toks) {
         const e = expand(t)
         if (isAbsolute(e) && !isInside(currentRoot(), e)) out.push(e)
@@ -1753,7 +1921,8 @@ function runKbCheckProcess(python, script, kbRoot, extraArgs = []) {
     }
     const handlers = createApiHandlers({
       getRoot: currentRoot, setRoot, awaitSync: () => syncChain.catch(() => {}),
-      dshHome, syncState, runSync, pluginSettings,
+      dshHome, syncState, runSync, enqueue, pluginSettings,
+      relocating,
       getCredentials: () => ctx.get('credentials'),
     })
     // 每条路都必须带 requestBody：dsh 靠它决定请求体怎么喂给 handler。
@@ -1797,7 +1966,7 @@ function describeMigration(migration) {
 
 
 /** 组装设置页 API 的三个 handler（Web Fetch API：Request → Response）。 */
-function createApiHandlers({ getRoot, setRoot, awaitSync, dshHome, syncState, runSync, pluginSettings, getCredentials }) {
+function createApiHandlers({ getRoot, setRoot, awaitSync, dshHome, syncState, runSync, enqueue, pluginSettings, getCredentials, relocating }) {
   /** 每个 handler 开头取一次当前库根：改位置后立刻是新值。 */
   const rootNow = () => getRoot()
   const resolveRefFor = async (ref) => {
@@ -1913,7 +2082,11 @@ function createApiHandlers({ getRoot, setRoot, awaitSync, dshHome, syncState, ru
         await walk(dir)
         return total
       }
-      docs += await countDocs(join(kbRoot, 'docs'))
+      // 项目内文档（projects/<id>/docs/）也是知识库内容：与 kb-check 的 stats.docs 同口径，漏数会让两处数字打架。
+      // 39 个项目串行递归要几百毫秒，打开设置页能感觉出来 —— 限流并发 6。
+      const docRoots = [join(kbRoot, 'docs')].concat(projectDirs.map((id) => join(kbRoot, 'projects', id, 'docs')))
+      const counts = await mapLimit(docRoots, 6, countDocs)
+      docs += counts.reduce((sum, n) => sum + n, 0)
       projects.sort((a, b) => a.id.localeCompare(b.id))
       // 只列目录名，不读文档正文
       let docDirs = []
@@ -1942,46 +2115,65 @@ function createApiHandlers({ getRoot, setRoot, awaitSync, dshHome, syncState, ru
 
     /** POST /api/local-kb/relocate：复制 → 校验 → 切换 → 旧目录改名。 */
     relocate: async (request) => {
-      let body = {}
-      try {
-        body = await request.json()
-      } catch {
-        body = {}
+      // 单飞：两个窗口同时搬同一库会互相覆盖目标目录。状态在第一个 await 之前置位，
+      // 写入闸（tools.guard）靠它挡住搬迁期间的 KB 写入。
+      if (relocating.state !== null) {
+        return jsonResponse(409, { ok: false, code: 'BUSY', reason: '已有迁移在进行，等它结束再试' })
       }
-      const parent = body && typeof body.parent === 'string' ? body.parent.trim() : ''
-      if (parent === '') return jsonResponse(200, { ok: false, code: 'BAD_REQUEST', blockers: ['缺少目标父目录'] })
-      // 正在同步就先等它收尾，避免边搬边传。
-      await awaitSync()
-      const current = getRoot()
-      const phase = (name) => { void syncState.record({ relocatePhase: name }) }
-      phase('copying')
-      const copy = await relocateCopy({ kbRoot: current, parent, onPhase: phase })
-      if (!copy.ok) {
+      relocating.state = { phase: 'starting', startedAt: new Date().toISOString() }
+      try {
+        let body = {}
+        try {
+          body = await request.json()
+        } catch {
+          body = {}
+        }
+        const parent = body && typeof body.parent === 'string' ? body.parent.trim() : ''
+        if (parent === '') return jsonResponse(200, { ok: false, code: 'BAD_REQUEST', blockers: ['缺少目标父目录'] })
+        // 正在同步就先等它收尾，避免边搬边传。
+        await awaitSync()
+        const current = getRoot()
+        const phase = (name) => {
+          relocating.state.phase = name
+          void syncState.record({ relocatePhase: name })
+        }
+        phase('copying')
+        const copy = await relocateCopy({ kbRoot: current, parent, onPhase: phase })
+        if (!copy.ok) {
+          void syncState.record({ relocatePhase: null })
+          return jsonResponse(200, { ok: false, ...copy })
+        }
+
+        // 切换：写设置 → 换内存根。设置没落盘就绝不能切：内存切了磁盘没切，
+        // 重启会回落旧位置，两份库并存（旧代码用 parent === null 判失败，该分支不可达）。
+        phase('switching')
+        const saved = savePluginSettings(dshHome, { parent })
+        if (!saved.ok) {
+          // 副本已经复制好了但从未启用：删掉，避免留下孤立的第二份库。
+          await rm(copy.target, { recursive: true, force: true }).catch(() => {})
+          void syncState.record({ relocatePhase: null })
+          return jsonResponse(200, {
+            ok: false, code: 'SETTINGS_FAILED', reason: saved.reason, target: copy.target,
+          })
+        }
+        Object.assign(pluginSettings, settingsOf(saved))
+        await setRoot(copy.target)
+
+        // 收尾：旧库改名保留。失败只是没改名，库已在新位置可用。
+        phase('renaming')
+        let legacyDir = null
+        try {
+          const candidate = legacyDirOf(current)
+          await rename(current, candidate)
+          legacyDir = candidate
+        } catch {
+          legacyDir = null
+        }
         void syncState.record({ relocatePhase: null })
-        return jsonResponse(200, { ok: false, ...copy })
+        return jsonResponse(200, { ok: true, kbRoot: copy.target, legacyDir, plan: copy.plan })
+      } finally {
+        relocating.state = null
       }
-
-      // 切换：写设置 → 换内存根
-      phase('switching')
-      const next = savePluginSettings(dshHome, { parent })
-      if (next.parent === null) {
-        return jsonResponse(200, { ok: false, code: 'SETTINGS_FAILED', target: copy.target })
-      }
-      Object.assign(pluginSettings, next)
-      await setRoot(copy.target)
-
-      // 收尾：旧库改名保留。失败只是没改名，库已在新位置可用。
-      phase('renaming')
-      let legacyDir = null
-      try {
-        const candidate = legacyDirOf(current)
-        await rename(current, candidate)
-        legacyDir = candidate
-      } catch {
-        legacyDir = null
-      }
-      void syncState.record({ relocatePhase: null })
-      return jsonResponse(200, { ok: true, kbRoot: copy.target, legacyDir, plan: copy.plan })
     },
 
     /** POST /api/local-kb/settings：保存远端根目录、自动同步开关、服务商标识。 */
@@ -1993,9 +2185,11 @@ function createApiHandlers({ getRoot, setRoot, awaitSync, dshHome, syncState, ru
         body = {}
       }
       if (body === null || typeof body !== 'object') body = {}
-      const next = savePluginSettings(dshHome, body)
-      Object.assign(pluginSettings, next)
-      return jsonResponse(200, { ok: true, settings: next })
+      const saved = savePluginSettings(dshHome, body)
+      if (!saved.ok) return jsonResponse(500, { ok: false, reason: saved.reason })
+      const settings = settingsOf(saved)
+      Object.assign(pluginSettings, settings)
+      return jsonResponse(200, { ok: true, settings })
     },
 
     /** POST /api/local-kb/clear：清除 WebDAV 凭据并恢复默认设置。 */
@@ -2012,58 +2206,67 @@ function createApiHandlers({ getRoot, setRoot, awaitSync, dshHome, syncState, ru
           // 凭据不存在或服务不可用：忽略，页面仍显示已清空
         }
       }
-      const next = savePluginSettings(dshHome, {
+      const saved = savePluginSettings(dshHome, {
         remoteDir: REMOTE_SYNC_DIR,
         autoSync: pluginSettings.autoSync,
         provider: 'custom',
       })
-      Object.assign(pluginSettings, next)
+      if (!saved.ok) return jsonResponse(500, { ok: false, reason: saved.reason })
+      const settings = settingsOf(saved)
+      Object.assign(pluginSettings, settings)
       await syncState.record({ lastSyncStatus: null, lastError: null, lastSyncAt: null, lastTrigger: null })
-      return jsonResponse(200, { ok: true, cleared, settings: next })
+      return jsonResponse(200, { ok: true, cleared, settings })
     },
 
     /** POST /api/local-kb/sync：上传（本地覆盖云端，远端多余文件删除）。 */
     sync: async () => {
-      const result = await runSync({ trigger: 'manual' })
+      const result = await enqueue(() => runSync({ trigger: 'manual' }))
       return jsonResponse(200, { ok: result.ok, ...result })
     },
 
     /** POST /api/local-kb/download：从云端下载，覆盖本地同名文件（本地多余文件保留）。 */
     download: async () => {
-      const kbRoot = rootNow()
-      const url = await resolveRefFor(CRED_URL_REF)
-      if (!url) return jsonResponse(200, { ok: false, reason: '未配置 WebDAV 链接' })
-      const user = (await resolveRefFor(CRED_USER_REF)) || ''
-      const password = (await resolveRefFor(CRED_PASSWORD_REF)) || ''
-      try {
-        const result = await downloadRoot({ kbRoot, url, user, password, remoteDir: pluginSettings.remoteDir })
-        // 下载后本地 mtime 全变了：重建基准，否则下次上传会把所有文件重推一遍
-        await syncState.saveFileMap(await rebuildFileMap(kbRoot))
-        await syncState.record({
-          lastSyncAt: new Date().toISOString(),
-          lastSyncStatus: result.failed.length === 0 ? 'ok' : 'failed',
-          lastError: result.failed.length === 0 ? null : result.failed.length + ' 个文件下载失败',
-          lastTrigger: 'download',
-          syncedFiles: result.written.length,
-          deletedFiles: 0,
-          remoteDir: pluginSettings.remoteDir,
-        })
-        return jsonResponse(200, {
-          ok: result.failed.length === 0,
-          written: result.written.length,
-          failed: result.failed,
-          total: result.total,
-        })
-      } catch (error) {
-        const message = error instanceof Error ? error.message : String(error)
-        await syncState.record({
-          lastSyncAt: new Date().toISOString(),
-          lastSyncStatus: 'failed',
-          lastError: message,
-          lastTrigger: 'download',
-        })
-        return jsonResponse(200, { ok: false, reason: message })
-      }
+      // 整个下载（含读凭据）都进队列：与上传/搬迁互斥，避免边下边传
+      // （下载改了 mtime，上传拿旧基准）。凭据读取放在队列里也让「同一时刻一个任务」成立。
+      return enqueue(async () => {
+        if (relocating.state !== null) {
+          return jsonResponse(200, { ok: false, reason: '知识库正在迁移，下载已跳过' })
+        }
+        const kbRoot = rootNow()
+        const url = await resolveRefFor(CRED_URL_REF)
+        if (!url) return jsonResponse(200, { ok: false, reason: '未配置 WebDAV 链接' })
+        const user = (await resolveRefFor(CRED_USER_REF)) || ''
+        const password = (await resolveRefFor(CRED_PASSWORD_REF)) || ''
+        try {
+          const result = await downloadRoot({ kbRoot, url, user, password, remoteDir: pluginSettings.remoteDir })
+          // 下载后本地 mtime 全变了：重建基准，否则下次上传会把所有文件重推一遍
+          await syncState.saveFileMap(await rebuildFileMap(kbRoot))
+          await syncState.record({
+            lastSyncAt: new Date().toISOString(),
+            lastSyncStatus: result.failed.length === 0 ? 'ok' : 'failed',
+            lastError: result.failed.length === 0 ? null : result.failed.length + ' 个文件下载失败',
+            lastTrigger: 'download',
+            syncedFiles: result.written.length,
+            deletedFiles: 0,
+            remoteDir: pluginSettings.remoteDir,
+          })
+          return jsonResponse(200, {
+            ok: result.failed.length === 0,
+            written: result.written.length,
+            failed: result.failed,
+            total: result.total,
+          })
+        } catch (error) {
+          const message = error instanceof Error ? error.message : String(error)
+          await syncState.record({
+            lastSyncAt: new Date().toISOString(),
+            lastSyncStatus: 'failed',
+            lastError: message,
+            lastTrigger: 'download',
+          })
+          return jsonResponse(200, { ok: false, reason: message })
+        }
+      })
     },
 
     /** POST /api/local-kb/test-link：用表单值（空则回退已存凭据）测 WebDAV 连通性。 */
@@ -2213,5 +2416,3 @@ function jsonResponse(status, body) {
     },
   })
 }
-
-

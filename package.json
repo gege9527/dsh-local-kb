@@ -1,6 +1,6 @@
 {
   "name": "dsh-local-kb",
-  "version": "0.6.7",
+  "version": "0.6.8",
   "description": "知识库 + 长期记忆插件：每轮注入记忆索引与知识地图、索引硬上限、禁止 AI 删除、镜像同步到 WebDAV",
   "keywords": [
     "dsh-plugin",
@@ -38,7 +38,8 @@
     "compatibility": {
       "dsh": ">=0.1.0 <0.3.0-0",
       "dshReleases": {
-        "0.2.2-alpha.2": "compatible"
+        "0.2.2-alpha.2": "compatible",
+        "0.2.3-alpha.4": "compatible"
       }
     }
   },
@@ -73,7 +74,7 @@
     "registry": "https://registry.npmjs.org/"
   },
   "scripts": {
-    "test": "node tests/skill-content.spec.mjs && node tests/tools.spec.mjs && node tests/add-project.spec.mjs && node tests/archive-project.spec.mjs && node tests/archive-note.spec.mjs && node tests/privacy.spec.mjs && node tests/card-quality.spec.mjs && node tests/kb-check.spec.mjs && node tests/kb-move.spec.mjs && node tests/gate.spec.mjs && node tests/api.spec.mjs && node tests/path.spec.mjs && node tests/bash.spec.mjs && node tests/code-write.spec.mjs && node tests/index-cap.spec.mjs && node tests/delete-guard.spec.mjs && node tests/inject.spec.mjs && node tests/mirror.spec.mjs && node tests/reminder.spec.mjs && node tests/settings.spec.mjs && node tests/uninstall.spec.mjs && node tests/relocate.spec.mjs && node tests/relocate-e2e.spec.mjs && node tests/migrate.spec.mjs && node tests/hit-rate.spec.mjs && node scripts/check-package.mjs",
+    "test": "node tests/skill-content.spec.mjs && node tests/tools.spec.mjs && node tests/kb-search-guard.spec.mjs && node tests/add-project.spec.mjs && node tests/archive-project.spec.mjs && node tests/archive-note.spec.mjs && node tests/archive-encoding.spec.mjs && node tests/privacy.spec.mjs && node tests/card-quality.spec.mjs && node tests/kb-check.spec.mjs && node tests/kb-check-root.spec.mjs && node tests/kb-move.spec.mjs && node tests/kb-move-rollback.spec.mjs && node tests/gate.spec.mjs && node tests/apply-patch.spec.mjs && node tests/api.spec.mjs && node tests/sync-queue.spec.mjs && node tests/path.spec.mjs && node tests/bash.spec.mjs && node tests/code-write.spec.mjs && node tests/index-cap.spec.mjs && node tests/delete-guard.spec.mjs && node tests/inject.spec.mjs && node tests/inject-cache.spec.mjs && node tests/mirror.spec.mjs && node tests/reminder.spec.mjs && node tests/settings.spec.mjs && node tests/uninstall.spec.mjs && node tests/relocate.spec.mjs && node tests/relocate-e2e.spec.mjs && node tests/migrate.spec.mjs && node tests/hit-rate.spec.mjs && node tests/audit-p0.spec.mjs && node tests/relocate-safety.spec.mjs && node tests/snippet.spec.mjs && node scripts/check-package.mjs",
     "test:skill": "node tests/skill-content.spec.mjs",
     "test:tools": "node tests/tools.spec.mjs",
     "test:kb-check": "node tests/kb-check.spec.mjs",
@@ -92,6 +93,10 @@
     "test:hit": "node tests/hit-rate.spec.mjs",
     "test:card-quality": "node tests/card-quality.spec.mjs",
     "test:hit-real": "node tests/hit-rate-real.mjs",
+    "test:apply-patch": "node tests/apply-patch.spec.mjs",
+    "test:sync-queue": "node tests/sync-queue.spec.mjs",
+    "test:inject-cache": "node tests/inject-cache.spec.mjs",
+    "test:kb-check-root": "node tests/kb-check-root.spec.mjs",
     "test:add": "node tests/add-project.spec.mjs",
     "test:archive": "node tests/archive-project.spec.mjs && node tests/archive-note.spec.mjs",
     "test:relocate": "node tests/relocate.spec.mjs && node tests/relocate-e2e.spec.mjs",
