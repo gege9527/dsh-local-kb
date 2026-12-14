@@ -3,7 +3,13 @@
 
 `<KB_ROOT>/`（默认 `~/.local-kb/`）：记忆在 `memory/`（全局）与 `projects/<id>/memory/`（项目级），索引都叫
 `MEMORY.md`；知识在 `projects/<id>/<id>.md`（项目页）、`projects/<id>/docs/`、`docs/`；项目路径只写
-`paths.yaml`，笔记里永不写路径。详细协议见技能 `SKILL.md` 与 `references/`。
+`paths.yaml`，笔记里永不写路径。详细协议调 `skill` 工具加载 `local-kb` 后按其正文执行。
+
+### 技能文件在哪
+
+`local-kb` 随插件包分发，不在用户技能目录，也不在知识库目录。要读 `SKILL.md`、`references/`
+或跑 `tools/` 时：先调用 `skill` 工具加载 `local-kb`，用返回的 base directory 拼相对路径；
+不要用 ls / find / grep 在文件系统里找技能文件。
 
 ### 先判断去哪搜
 
@@ -34,7 +40,7 @@
 ### 写入
 
 - 学到即写（决策/纠正/约束/可复用的坑）；**收尾过一遍**：晋升结论、退休临时状态，没值得留的就说明，别硬写。
-- **写记忆前读**技能里的 `references/memory.md`（召回 + 字段协议 + 写入自检），模板见 `references/templates.md`。
+- **写记忆前读** `references/memory.md`（技能 base directory 下；召回 + 字段协议 + 写入自检），模板见 `references/templates.md`。
 - **未入库先入库**：给项目写知识（项目页、docs/、memory/）前，看注入地图的「当前项目」——
   未标注或标「未入库」→ 直接跑 `kb-add-project.py`（空文件夹也建）；项目相关文档不进全局 `docs/`。
   **禁止只回复「已记住」而不落盘**；写完回报「已写入知识库：<相对路径>」。

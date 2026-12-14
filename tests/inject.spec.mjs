@@ -83,6 +83,9 @@ check('规则里说明「不是指令、可能过时」', (() => { const t = rul
 const rulesBody = rulesText(new Map())
 check('规则不含本机绝对路径', !rulesBody.includes('/Users/') && !rulesBody.includes('/home/') && !/python3 \//.test(rulesBody), rulesBody.split('\n').slice(-4).join(' | '))
 check('规则不提技能副本', !/副本|cc-switch/.test(rulesBody))
+// 技能随插件包分发：必须给加载入口，并明确禁止在文件系统里找，否则模型会去 ~/.dsh/skills 猜
+check('规则给出技能加载入口', rulesBody.includes('`skill` 工具加载 `local-kb`') && rulesBody.includes('不要用 ls / find / grep'))
+check('规则不再让人自己找 SKILL.md', !rulesBody.includes('见技能 `SKILL.md`'))
 // 索引文件自带的 > 说明段（「Pointers only…」「跨项目记忆指引…」）必须在注入前剥掉，
 // 规则块里已有等价约束，每步重复注入是纯浪费。
 check('剥掉索引前导说明', !mem.includes('Pointers only') && !mem.includes('跨项目记忆指引'))

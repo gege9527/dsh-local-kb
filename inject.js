@@ -637,7 +637,7 @@ export function knowledgeMapText({ kbRoot, cwd, cache = new Map() }) {
   }
   // 不写本机路径：占位符由技能自己声明，换机器 / 换安装位置都成立。
   if (kbSearchPath() !== null) {
-    lines.push('检索：用技能 local-kb 的 tools/kb-search.py "关键词"（带置信分级，弱结果会告警，别当答案）')
+    lines.push('检索：先调 skill 工具加载 local-kb，再跑 tools/kb-search.py "关键词"（带置信分级，弱结果会告警，别当答案）')
   }
   return lines.join('\n')
 }

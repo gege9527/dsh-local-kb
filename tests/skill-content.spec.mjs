@@ -59,6 +59,9 @@ check('不再带版本标记', !snippet.includes('KB_LOCAL_VERSION'))
 // K 条的裸 grep 必须按目录限定并排除 archive：projects/*/*.md 会漏掉 projects/<id>/docs/**
 check('K 条检索范围按目录写', snippet.includes('限定 `projects/` 与 `docs/`') && snippet.includes('排除 `archive/`'))
 check('K 条不再用会漏层级的 glob', !snippet.includes('projects/*/*.md'))
+// 技能随插件包分发：常驻规则与目录描述都要说明加载入口，防止模型按 ~/.dsh/skills 猜路径
+check('常驻块写明技能加载入口', snippet.includes('先调用 `skill` 工具加载 `local-kb`'))
+check('技能描述写明加载方式', /description: >-[\s\S]*?skill 工具加载/.test(skill))
 
 // 5. 建档步骤编号连续（删步骤后不留空洞）
 const cp = read(path.join(skillDir, 'references', 'code-project.md'))
